@@ -1123,6 +1123,13 @@ const createCard = async (cardData) => {
     isActive: cardData.isActive !== undefined ? (cardData.isActive === 'true' || cardData.isActive === true) : true,
     showInPopup: cardData.showInPopup !== undefined ? (cardData.showInPopup === 'true' || cardData.showInPopup === true) : true,
     showInMailer: cardData.showInMailer !== undefined ? (cardData.showInMailer === 'true' || cardData.showInMailer === true) : true,
+    mailerDaysOfWeek: (() => {
+      let days = cardData.mailerDaysOfWeek;
+      if (typeof days === 'string') {
+        try { days = JSON.parse(days); } catch (e) { days = days.split(',').map(Number); }
+      }
+      return Array.isArray(days) ? days.map(Number).filter(d => !isNaN(d) && d >= 0 && d <= 6) : [0, 1, 2, 3, 4, 5, 6];
+    })(),
     category: cardData.category && cardData.category !== '' && cardData.category !== 'null' ? cardData.category : null,
     customHtml: cardData.customHtml || null,
     customSubject: cardData.customSubject || null,
@@ -1206,6 +1213,15 @@ const updateCard = async (cardId, updateData, files = null) => {
   }
   if (updateData.showInMailer !== undefined) {
     updateData.showInMailer = updateData.showInMailer === 'true' || updateData.showInMailer === true;
+  }
+  if (updateData.mailerDaysOfWeek !== undefined) {
+    let days = updateData.mailerDaysOfWeek;
+    if (typeof days === 'string') {
+      try { days = JSON.parse(days); } catch (e) { days = days.split(',').map(Number); }
+    }
+    updateData.mailerDaysOfWeek = Array.isArray(days)
+      ? days.map(Number).filter(d => !isNaN(d) && d >= 0 && d <= 6)
+      : [0, 1, 2, 3, 4, 5, 6];
   }
   if (updateData.category !== undefined) {
     updateData.category = updateData.category && updateData.category !== '' && updateData.category !== 'null' ? updateData.category : null;

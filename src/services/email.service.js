@@ -637,6 +637,71 @@ const renderOfferOfTheDayEmailHtml = (fullName, offer, customBodyTemplate) => {
   `);
 };
 
+const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate) => {
+  let postsHtml = '';
+  if (posts && posts.length > 0) {
+    postsHtml = `
+      <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 24px; border-collapse: separate; border-spacing: 0 10px;">
+        ${posts.map((post, idx) => {
+          const typeBadge = post.postType === 'share'
+            ? `<span style="background:#ECFDF5;color:#047857;font-size:11px;font-weight:700;padding:2px 8px;border-radius:12px;text-transform:uppercase;letter-spacing:0.5px;">Share</span>`
+            : `<span style="background:#EFF6FF;color:#1D4ED8;font-size:11px;font-weight:700;padding:2px 8px;border-radius:12px;text-transform:uppercase;letter-spacing:0.5px;">Ask</span>`;
+          const titleText = post.question || post.title || post.content || 'Ask & Share post';
+          const truncatedTitle = titleText.length > 120 ? titleText.substring(0, 117) + '...' : titleText;
+          const authorName = post.userId?.userDetailId?.fullName || post.userId?.userDetailId?.businessName || 'Community Member';
+
+          return `
+            <tr>
+              <td style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:14px 16px;">
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+                  ${typeBadge}
+                  <span style="font-size:12px;color:#64748B;">by <strong>${authorName}</strong></span>
+                </div>
+                <a href="${APP_URL}/ask" style="color:#0F172A;font-size:14px;font-weight:600;line-height:1.4;text-decoration:none;display:block;">
+                  ${truncatedTitle}
+                </a>
+              </td>
+            </tr>
+          `;
+        }).join('')}
+      </table>
+    `;
+  }
+
+  if (customBodyTemplate) {
+    let resolvedBody = customBodyTemplate
+      .replace(/{name}/g, fullName)
+      .replace(/{fullName}/g, fullName);
+
+    if (resolvedBody.includes('{posts}')) {
+      resolvedBody = resolvedBody.replace(/{posts}/g, postsHtml);
+    } else {
+      resolvedBody += postsHtml;
+    }
+
+    if (resolvedBody.includes('<!DOCTYPE') || resolvedBody.includes('<html')) {
+      return resolvedBody;
+    }
+
+    return baseTemplate(`
+      ${resolvedBody}
+      ${ctaButton(`${APP_URL}/ask`, 'Explore Ask & Share →')}
+    `);
+  }
+
+  return baseTemplate(`
+    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Trending on Ask & Share 💬</h2>
+    <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
+      Hi <strong>${fullName}</strong>,<br/>
+      Here is what people in your city are asking and sharing on Connect India. Join the conversation, share your thoughts, or get answers to your questions!
+    </p>
+
+    ${postsHtml}
+
+    ${ctaButton(`${APP_URL}/ask`, 'Explore All Questions & Shares →')}
+  `);
+};
+
 // ─── Email Verification OTP ─────────────────────────────────────────────────
 
 const sendEmailOtpCode = async (email, otp) => {
@@ -690,6 +755,7 @@ module.exports = {
   renderIncompleteProfileEmailHtml,
   renderCityIndustrySnapshotEmailHtml,
   renderOfferOfTheDayEmailHtml,
+  renderAskShareEmailHtml,
 };
 
 

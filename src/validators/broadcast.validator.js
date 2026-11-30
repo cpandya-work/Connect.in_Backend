@@ -40,7 +40,7 @@ const targetedEmailBroadcastSchema = Joi.object({
 });
 
 const testScheduledMailerSchema = Joi.object({
-  type: Joi.string().valid('INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY').required().messages({
+  type: Joi.string().valid('INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE').required().messages({
     'any.required': 'Mailer type is required',
     'any.only': 'Invalid mailer type'
   }),

@@ -68,6 +68,10 @@ const cardSchema = new mongoose.Schema({
     type: Boolean,
     default: true
   },
+  mailerDaysOfWeek: {
+    type: [Number], // 0 = Sunday, 1 = Monday, 2 = Tuesday, 3 = Wednesday, 4 = Thursday, 5 = Friday, 6 = Saturday
+    default: [0, 1, 2, 3, 4, 5, 6] // Default enabled for all days if showInMailer is true
+  },
   category: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'OfferCategory',

@@ -1,6 +1,7 @@
 const User = require('../models/User.model');
 const UserDetail = require('../models/UserDetail.model');
 const Card = require('../models/Card.model');
+const Post = require('../models/Post.model');
 const MailQueue = require('../models/MailQueue.model');
 const Setting = require('../models/Setting.model');
 const {
@@ -8,6 +9,7 @@ const {
   renderIncompleteProfileEmailHtml,
   renderCityIndustrySnapshotEmailHtml,
   renderOfferOfTheDayEmailHtml,
+  renderAskShareEmailHtml,
 } = require('./email.service');
 
 
@@ -24,6 +26,9 @@ const getMailerSetting = async (type) => {
     const defaultSettings = {
       INCOMPLETE_PROFILE: {
         isEnabled: true,
+        daysOfWeek: [0], // 0 = Sunday
+        sendTime: '09:00',
+        specificDate: null,
         subject: 'Action Required: Complete your Connect India profile! 🚀',
         body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Complete your profile, {name}! 🚀</h2>
 <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
@@ -45,6 +50,9 @@ const getMailerSetting = async (type) => {
       },
       CITY_INDUSTRY_SNAPSHOT: {
         isEnabled: true,
+        daysOfWeek: [0], // 0 = Sunday
+        sendTime: '10:00',
+        specificDate: null,
         subject: 'Weekly Network Snapshot: New Matches in your City & Industry 🌐',
         body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Weekly Network Snapshot 🌐</h2>
 <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
@@ -55,6 +63,9 @@ const getMailerSetting = async (type) => {
       },
       OFFER_OF_THE_DAY: {
         isEnabled: true,
+        daysOfWeek: [0, 1, 2, 3, 4, 5, 6], // Every day
+        sendTime: '12:00',
+        specificDate: null,
         subject: '{offerName} 🎁',
         body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Offer of the Day! 🎁</h2>
 <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
@@ -70,6 +81,29 @@ const getMailerSetting = async (type) => {
       <h3 style="margin:0 0 8px;color:#081332;font-size:18px;font-weight:700;">{offerName}</h3>
       <p style="margin:0 0 16px;color:#495057;font-size:14px;line-height:1.6;">{offerDescription}</p>
       {offerFeatures}
+    </td>
+  </tr>
+</table>`
+      },
+      ASK_SHARE: {
+        isEnabled: true,
+        daysOfWeek: [3], // 3 = Wednesday
+        sendTime: '10:00',
+        specificDate: null,
+        subject: 'Weekly Ask & Share Updates: Trending in your Network 💬',
+        body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Trending on Ask & Share 💬</h2>
+<p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
+  Hi <strong>{name}</strong>,<br/>
+  Check out what people in your community and industry are asking and sharing right now. Join the conversation and share your expertise!
+</p>
+
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;margin-bottom:24px;">
+  <tr>
+    <td style="padding:20px 24px;">
+      <h3 style="margin:0 0 8px;color:#081332;font-size:16px;font-weight:700;">Community Highlights</h3>
+      <p style="margin:0 0 12px;color:#495057;font-size:14px;line-height:1.6;">
+        Discover recent recommendations, industry insights, and questions from professionals in your network.
+      </p>
     </td>
   </tr>
 </table>`
@@ -176,11 +210,13 @@ const scheduleCityIndustrySnapshots = async () => {
     const customBody = setting.body;
 
     // Fetch active users with completed city/industry fields & valid verified email
+    // Exclude users who turned off 'peopleNearYou' email preference
     const targetUsers = await UserDetail.find({
       email: { $exists: true, $ne: null, $ne: '' },
       isEmailVerified: true,
       city: { $exists: true, $ne: null },
-      industry: { $exists: true, $ne: null, $ne: '' }
+      industry: { $exists: true, $ne: null, $ne: '' },
+      'emailPreferences.peopleNearYou': { $ne: false }
     }).select('_id email fullName city industry').lean();
 
     const total = targetUsers.length;
@@ -253,25 +289,35 @@ const scheduleOfferOfTheDay = async () => {
       return { scheduled: 0 };
     }
 
-    // Get active offer cards enabled for mailers
-    const activeCards = await Card.find({ isActive: true, showInMailer: true }).lean();
+    // Filter active cards enabled for mailers that are scheduled for today's day of week
+    const currentDayOfWeek = new Date().getDay(); // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+    const activeCards = await Card.find({
+      isActive: true,
+      showInMailer: true,
+      $or: [
+        { mailerDaysOfWeek: { $exists: false } },
+        { mailerDaysOfWeek: { $size: 0 } },
+        { mailerDaysOfWeek: currentDayOfWeek }
+      ]
+    }).lean();
+
     if (activeCards.length === 0) {
-      console.log('[Scheduler] No active cards/offers enabled for mailers found. Skipping Offer of the Day.');
+      console.log(`[Scheduler] No active cards/offers enabled for mailers on day ${currentDayOfWeek}. Skipping Offer of the Day.`);
       return { scheduled: 0 };
     }
-    // Select one active card randomly as the offer of the day
+    // Select one active card randomly among the offers scheduled for today
     const offer = activeCards[Math.floor(Math.random() * activeCards.length)];
 
     // Fetch the last 5000 registered users who are active
     const users = await User.find({ isActive: true })
       .sort({ createdAt: -1 })
       .limit(5000)
-      .populate('userDetailId', 'email fullName isEmailVerified')
+      .populate('userDetailId', 'email fullName isEmailVerified emailPreferences')
       .lean();
 
     const targetUsers = users
       .map(u => u.userDetailId)
-      .filter(ud => ud && ud.email && ud.isEmailVerified === true);
+      .filter(ud => ud && ud.email && ud.isEmailVerified === true && ud.emailPreferences?.recommendedOffers !== false);
 
     const total = targetUsers.length;
     console.log(`[Scheduler] Found ${total} active users with emails out of last 5000.`);
@@ -312,6 +358,129 @@ const scheduleOfferOfTheDay = async () => {
     return { scheduled: queuedCount };
   } catch (err) {
     console.error('[Scheduler] Error scheduling offer of the day:', err);
+    throw err;
+  }
+};
+
+/**
+ * 4. Ask & Share Scheduled Mailer Generator
+ * Finds active users who have not opted out of askShareNotifications.
+ * For each user, fetches up to 10 ask/share posts in their same city:
+ *   - Priority 1: Posts created today in the user's city
+ *   - Priority 2: If fewer than 10 today, backfill from previous dates in the same city (max 10 total)
+ */
+const scheduleAskShareMailers = async () => {
+  try {
+    console.log('[Scheduler] Generating Ask & Share mailers...');
+
+    const setting = await getMailerSetting('ASK_SHARE');
+    if (!setting.isEnabled) {
+      console.log('[Scheduler] Ask & Share mailers are disabled in settings. Skipping.');
+      return { scheduled: 0 };
+    }
+
+    const customSubject = setting.subject || 'Weekly Ask & Share Updates: Trending in your Network 💬';
+    const customBody = setting.body;
+
+    // Fetch verified users with valid city who have not disabled Ask-Share notifications
+    const targetUsers = await UserDetail.find({
+      email: { $exists: true, $ne: null, $ne: '' },
+      isEmailVerified: true,
+      city: { $exists: true, $ne: null },
+      'emailPreferences.askShareNotifications': { $ne: false }
+    }).select('_id email fullName city').lean();
+
+    const total = targetUsers.length;
+    console.log(`[Scheduler] Found ${total} target users for Ask & Share mailer.`);
+    if (total === 0) return { scheduled: 0 };
+
+    const now = new Date();
+    const startOfToday = new Date(now);
+    startOfToday.setHours(0, 0, 0, 0);
+
+    // Cache posts per city to avoid redundant queries across multiple users in the same city
+    const cityPostsCache = new Map();
+
+    const getCityPosts = async (cityId) => {
+      const cityKey = String(cityId);
+      if (cityPostsCache.has(cityKey)) {
+        return cityPostsCache.get(cityKey);
+      }
+
+      // Query posts posted today in this city
+      const todayPosts = await Post.find({
+        authorCity: cityId,
+        isApproved: true,
+        createdAt: { $gte: startOfToday }
+      })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .populate({
+          path: 'userId',
+          populate: { path: 'userDetailId', select: 'fullName businessName' }
+        })
+        .lean();
+
+      let finalPosts = [...todayPosts];
+
+      // If fewer than 10 posts posted today, take previous dates' posts in the same city capped to max 10
+      if (finalPosts.length < 10) {
+        const remainingLimit = 10 - finalPosts.length;
+        const previousPosts = await Post.find({
+          authorCity: cityId,
+          isApproved: true,
+          createdAt: { $lt: startOfToday }
+        })
+          .sort({ createdAt: -1 })
+          .limit(remainingLimit)
+          .populate({
+            path: 'userId',
+            populate: { path: 'userDetailId', select: 'fullName businessName' }
+          })
+          .lean();
+
+        finalPosts = finalPosts.concat(previousPosts);
+      }
+
+      cityPostsCache.set(cityKey, finalPosts);
+      return finalPosts;
+    };
+
+    let queuedCount = 0;
+    const bulkOps = [];
+
+    for (const user of targetUsers) {
+      if (!user.city) continue;
+
+      const posts = await getCityPosts(user.city);
+      // Only queue email if matching community posts exist in their city
+      if (posts && posts.length > 0) {
+        bulkOps.push({
+          recipient: user.email,
+          recipientName: user.fullName || 'User',
+          subject: customSubject,
+          html: renderAskShareEmailHtml(user.fullName || 'User', posts, customBody),
+          type: 'ASK_SHARE',
+          scheduledFor: now,
+          status: 'pending'
+        });
+      }
+    }
+
+    if (bulkOps.length > 0) {
+      // Insert in chunks of 500 to avoid payload limits
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < bulkOps.length; i += CHUNK_SIZE) {
+        const chunk = bulkOps.slice(i, i + CHUNK_SIZE);
+        await MailQueue.insertMany(chunk);
+        queuedCount += chunk.length;
+      }
+    }
+
+    console.log(`[Scheduler] Scheduled ${queuedCount} Ask & Share emails.`);
+    return { scheduled: queuedCount };
+  } catch (err) {
+    console.error('[Scheduler] Error scheduling Ask & Share mailers:', err);
     throw err;
   }
 };
@@ -387,9 +556,92 @@ const processMailQueue = async () => {
   }
 };
 
+/**
+ * 5. Dynamic Scheduled Mailer Runner
+ * Called periodically (e.g. every minute or every 5 minutes).
+ * Evaluates each mailer's configured daysOfWeek, sendTime, and specificDate.
+ * If the current moment matches, it generates the appropriate mailers.
+ */
+const runDynamicScheduledMailers = async () => {
+  try {
+    const settingDoc = await Setting.findOne({ key: 'scheduled_mailers_settings' });
+    const settings = settingDoc?.value || {};
+
+    const now = new Date();
+    // Using local/configured time
+    const currentDay = now.getDay(); // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+    const currentHours = String(now.getHours()).padStart(2, '0');
+    const currentMinutes = String(now.getMinutes()).padStart(2, '0');
+    const currentTimeStr = `${currentHours}:${currentMinutes}`;
+    const todayDateStr = now.toISOString().split('T')[0];
+
+    const mailerTypes = ['INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
+
+    for (const type of mailerTypes) {
+      const config = settings[type];
+      if (!config || !config.isEnabled) continue;
+
+      const sendTime = config.sendTime || '09:00';
+      const daysOfWeek = Array.isArray(config.daysOfWeek) ? config.daysOfWeek : [0];
+      const specificDate = config.specificDate;
+
+      // Check time match (within the minute)
+      if (currentTimeStr !== sendTime) continue;
+
+      let shouldRun = false;
+
+      if (specificDate) {
+        // One-time run on a specific date
+        if (specificDate === todayDateStr) {
+          shouldRun = true;
+        }
+      } else {
+        // Recurring run on matching days of week
+        if (daysOfWeek.includes(currentDay)) {
+          shouldRun = true;
+        }
+      }
+
+      if (!shouldRun) continue;
+
+      // Guard against running multiple times in the same minute
+      const lastRunKey = `last_run_${type}`;
+      const lastRunDoc = await Setting.findOne({ key: lastRunKey });
+      const lastRunDate = lastRunDoc?.value;
+      const currentRunStamp = `${todayDateStr}_${currentTimeStr}`;
+
+      if (lastRunDate === currentRunStamp) {
+        continue;
+      }
+
+      await Setting.findOneAndUpdate(
+        { key: lastRunKey },
+        { value: currentRunStamp },
+        { upsert: true }
+      );
+
+      console.log(`[Scheduler] Triggering dynamic scheduled mailer: ${type} at ${currentTimeStr}`);
+
+      if (type === 'INCOMPLETE_PROFILE') {
+        await scheduleIncompleteProfiles();
+      } else if (type === 'CITY_INDUSTRY_SNAPSHOT') {
+        await scheduleCityIndustrySnapshots();
+      } else if (type === 'OFFER_OF_THE_DAY') {
+        await scheduleOfferOfTheDay();
+      } else if (type === 'ASK_SHARE') {
+        await scheduleAskShareMailers();
+      }
+    }
+  } catch (err) {
+    console.error('[Scheduler] Error in runDynamicScheduledMailers:', err);
+  }
+};
+
 module.exports = {
   scheduleIncompleteProfiles,
   scheduleCityIndustrySnapshots,
   scheduleOfferOfTheDay,
+  scheduleAskShareMailers,
   processMailQueue,
+  runDynamicScheduledMailers,
 };

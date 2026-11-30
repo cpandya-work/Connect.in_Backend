@@ -43,6 +43,10 @@ const createCardSchema = Joi.object({
   isActive: Joi.boolean().optional().default(true),
   showInPopup: Joi.boolean().optional().default(true),
   showInMailer: Joi.boolean().optional().default(true),
+  mailerDaysOfWeek: Joi.alternatives().try(
+    Joi.array().items(Joi.number().integer().min(0).max(6)),
+    Joi.string()
+  ).optional(),
   category: Joi.string().trim().hex().length(24).optional().allow(null, ''),
   customHtml: Joi.string().trim().optional().allow(null, ''),
   customSubject: Joi.string().trim().optional().allow(null, '')
@@ -89,6 +93,10 @@ const updateCardSchema = Joi.object({
   isActive: Joi.boolean().optional(),
   showInPopup: Joi.boolean().optional(),
   showInMailer: Joi.boolean().optional(),
+  mailerDaysOfWeek: Joi.alternatives().try(
+    Joi.array().items(Joi.number().integer().min(0).max(6)),
+    Joi.string()
+  ).optional(),
   category: Joi.string().trim().hex().length(24).optional().allow(null, ''),
   customHtml: Joi.string().trim().optional().allow(null, ''),
   customSubject: Joi.string().trim().optional().allow(null, '')

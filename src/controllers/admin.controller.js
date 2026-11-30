@@ -94,6 +94,8 @@ const Setting = require('../models/Setting.model');
 const CardClick = require('../models/CardClick.model');
 const Card = require('../models/Card.model');
 const UserDetail = require('../models/UserDetail.model');
+const Post = require('../models/Post.model');
+const City = require('../models/City.model');
 const mongoose = require('mongoose');
 
 const getPopupSettingCtrl = asyncHandler(async (req, res) => {
@@ -2079,7 +2081,8 @@ const getScheduledMailersStatsCtrl = asyncHandler(async (req, res) => {
   const formattedStats = {
     INCOMPLETE_PROFILE: { pending: 0, sent: 0, failed: 0 },
     CITY_INDUSTRY_SNAPSHOT: { pending: 0, sent: 0, failed: 0 },
-    OFFER_OF_THE_DAY: { pending: 0, sent: 0, failed: 0 }
+    OFFER_OF_THE_DAY: { pending: 0, sent: 0, failed: 0 },
+    ASK_SHARE: { pending: 0, sent: 0, failed: 0 }
   };
 
   stats.forEach(item => {
@@ -2090,7 +2093,13 @@ const getScheduledMailersStatsCtrl = asyncHandler(async (req, res) => {
     }
   });
 
-  success(res, { stats: formattedStats }, 'Scheduled mailer stats retrieved successfully');
+  // Calculate total verified emails
+  const totalVerifiedEmails = await UserDetail.countDocuments({
+    email: { $exists: true, $ne: null, $ne: '' },
+    isEmailVerified: true
+  });
+
+  success(res, { stats: formattedStats, totalVerifiedEmails }, 'Scheduled mailer stats retrieved successfully');
 });
 
 /**
@@ -2276,7 +2285,8 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
   const {
     renderIncompleteProfileEmailHtml,
     renderCityIndustrySnapshotEmailHtml,
-    renderOfferOfTheDayEmailHtml
+    renderOfferOfTheDayEmailHtml,
+    renderAskShareEmailHtml,
   } = require('../services/email.service');
 
   let subject = '';
@@ -2286,22 +2296,96 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
   const defaultSubjects = {
     INCOMPLETE_PROFILE: 'Action Required: Complete your Connect India profile! 🚀',
     CITY_INDUSTRY_SNAPSHOT: 'Weekly Network Snapshot: New Matches in your City & Industry 🌐',
-    OFFER_OF_THE_DAY: '{offerName} 🎁'
+    OFFER_OF_THE_DAY: '{offerName} 🎁',
+    ASK_SHARE: 'Weekly Ask & Share Updates: Trending in your Network 💬'
   };
   const configuredSubject = (mailerSetting && mailerSetting.value && mailerSetting.value[type]?.subject) || defaultSubjects[type];
   const configuredBody = mailerSetting && mailerSetting.value && mailerSetting.value[type]?.body;
 
+  const recipientName = recipientUserDetail?.fullName || 'Member';
+
   if (type === 'INCOMPLETE_PROFILE') {
-    subject = `${configuredSubject} (TEST)`;
-    html = renderIncompleteProfileEmailHtml('Test User', configuredBody);
+    subject = configuredSubject;
+    html = renderIncompleteProfileEmailHtml(recipientName, configuredBody);
   } else if (type === 'CITY_INDUSTRY_SNAPSHOT') {
-    subject = `${configuredSubject} (TEST)`;
-    const dummyMatches = [
-      { fullName: 'Jane Doe', position: 'Senior Software Engineer', company: 'Tech Solutions' },
-      { fullName: 'John Smith', position: 'Product Lead', company: 'Innovate Hub' },
-      { fullName: 'Priya Sharma', position: 'Data Scientist', company: 'AI Analytics' }
-    ];
-    html = renderCityIndustrySnapshotEmailHtml('Test User', dummyMatches, configuredBody);
+    subject = configuredSubject;
+    const chennaiCity = await City.findOne({ name: /chennai/i }).lean();
+    let matches = [];
+    if (chennaiCity) {
+      matches = await UserDetail.find({
+        city: chennaiCity._id,
+        fullName: { $exists: true, $ne: '' }
+      })
+        .sort({ _id: -1 })
+        .limit(5)
+        .select('fullName position company')
+        .lean();
+    }
+    // Fallback: if no records in Chennai or recipient has city, try recipient's city
+    if (matches.length === 0 && recipientUserDetail?.city) {
+      matches = await UserDetail.find({
+        city: recipientUserDetail.city,
+        fullName: { $exists: true, $ne: '' }
+      })
+        .sort({ _id: -1 })
+        .limit(5)
+        .select('fullName position company')
+        .lean();
+    }
+    // Fallback: take latest records across all cities
+    if (matches.length === 0) {
+      matches = await UserDetail.find({
+        fullName: { $exists: true, $ne: '' }
+      })
+        .sort({ _id: -1 })
+        .limit(5)
+        .select('fullName position company')
+        .lean();
+    }
+    html = renderCityIndustrySnapshotEmailHtml(recipientName, matches, configuredBody);
+  } else if (type === 'ASK_SHARE') {
+    subject = configuredSubject;
+    let testPosts = [];
+    const chennaiCity = await City.findOne({ name: /chennai/i }).lean();
+    if (chennaiCity) {
+      testPosts = await Post.find({
+        authorCity: chennaiCity._id,
+        isApproved: true
+      })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .populate({
+          path: 'userId',
+          populate: { path: 'userDetailId', select: 'fullName businessName' }
+        })
+        .lean();
+    }
+    // Fallback: if no posts in Chennai, try recipient's city
+    if (testPosts.length === 0 && recipientUserDetail?.city) {
+      testPosts = await Post.find({
+        authorCity: recipientUserDetail.city,
+        isApproved: true
+      })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .populate({
+          path: 'userId',
+          populate: { path: 'userDetailId', select: 'fullName businessName' }
+        })
+        .lean();
+    }
+    // Fallback: take latest approved posts across all cities
+    if (testPosts.length === 0) {
+      testPosts = await Post.find({ isApproved: true })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .populate({
+          path: 'userId',
+          populate: { path: 'userDetailId', select: 'fullName businessName' }
+        })
+        .lean();
+    }
+    html = renderAskShareEmailHtml(recipientName, testPosts, configuredBody);
   } else if (type === 'OFFER_OF_THE_DAY') {
     let offer = await Card.findOne({ isActive: true, showInMailer: true }).lean();
     if (!offer) {
@@ -2322,8 +2406,8 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     }
     const subjectTemplate = offer.customSubject || configuredSubject;
     const resolvedSubject = subjectTemplate.replace(/{offerName}/g, offer.name).replace(/{name}/g, offer.name);
-    subject = `${resolvedSubject} (TEST)`;
-    html = renderOfferOfTheDayEmailHtml('Test User', offer, configuredBody);
+    subject = resolvedSubject;
+    html = renderOfferOfTheDayEmailHtml(recipientName, offer, configuredBody);
   } else {
     return res.status(400).json({ success: false, message: 'Invalid mailer type' });
   }
