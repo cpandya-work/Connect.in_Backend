@@ -10,11 +10,13 @@ const Industry = require('../models/Industry.model');
 const Card = require('../models/Card.model');
 const AuthBanner = require('../models/AuthBanner.model');
 const UserRequests = require('../models/UserRequests.model');
+const UserConnections = require('../models/UserConnections.model');
 const UserLikes = require('../models/UserLikes.model');
 const Post = require('../models/Post.model');
 const Position = require('../models/Position.model');
 const UserChat = require('../models/UserChat.model');
 const CardClick = require('../models/CardClick.model');
+const MailQueue = require('../models/MailQueue.model');
 const { deleteFromCloudinary } = require('../utils/cloudinary');
 const { sendBroadcastOfferEmail } = require('./email.service');
 
@@ -1558,6 +1560,20 @@ const getUnverifiedEmailUsersByRegistration = async (days) => {
   })).filter(user => user.email);
 };
 
+const ASK_POST_FILTER = {
+  isApproved: true,
+  postType: { $ne: 'share' },
+  'targetSegments.postType': { $ne: 'share' }
+};
+
+const SHARE_POST_FILTER = {
+  isApproved: true,
+  $or: [
+    { postType: 'share' },
+    { 'targetSegments.postType': 'share' }
+  ]
+};
+
 /**
  * Get core platform metrics snapshot for Admin Dashboard
  * @returns {Promise<Object>} Object containing stats counts
@@ -1565,21 +1581,33 @@ const getUnverifiedEmailUsersByRegistration = async (days) => {
 const getDashboardStats = async () => {
   const [
     totalUsers,
+    totalConnections,
     totalConnectionRequests,
     totalLikes,
     totalOffers,
+    totalAskedItems,
     totalSharedItems,
+    shareViewsAgg,
     totalChatMessages,
     incompleteDetails,
     totalBusinesses,
+    verifiedBusinesses,
+    pendingBusinesses,
     totalOfferClicks,
-    totalReshares
+    totalReshares,
+    notificationMailsAgg
   ] = await Promise.all([
     User.countDocuments({}),
-    UserRequests.countDocuments({}),
+    UserConnections.countDocuments({}),
+    UserRequests.countDocuments({ status: 'pending' }),
     UserLikes.countDocuments({}),
     Card.countDocuments({}),
-    Post.countDocuments({ isApproved: true }),
+    Post.countDocuments(ASK_POST_FILTER),
+    Post.countDocuments(SHARE_POST_FILTER),
+    Post.aggregate([
+      { $match: SHARE_POST_FILTER },
+      { $group: { _id: null, totalViews: { $sum: { $ifNull: ['$views', 0] } } } }
+    ]),
     UserChat.countDocuments({}),
     UserDetail.find({
       $or: [
@@ -1590,9 +1618,38 @@ const getDashboardStats = async () => {
       ]
     }).select('_id'),
     UserDetail.countDocuments({ isBusinessProfile: true }),
+    UserDetail.countDocuments({ isBusinessProfile: true, businessApprovalStatus: 'approved' }),
+    UserDetail.countDocuments({
+      isBusinessProfile: true,
+      $or: [
+        { businessApprovalStatus: 'pending' },
+        { businessApprovalStatus: { $exists: false } },
+        { businessApprovalStatus: null }
+      ]
+    }),
     CardClick.countDocuments({}),
-    Post.countDocuments({ sharedPostId: { $ne: null } })
+    Post.countDocuments({ sharedPostId: { $ne: null } }),
+    MailQueue.aggregate([
+      {
+        $match: {
+          status: 'sent',
+          type: { $in: ['ASK_SHARE', 'OFFER_OF_THE_DAY', 'CITY_INDUSTRY_SNAPSHOT'] }
+        }
+      },
+      { $group: { _id: '$type', count: { $sum: 1 } } }
+    ])
   ]);
+
+  const mailCountMap = {};
+  notificationMailsAgg.forEach(item => {
+    mailCountMap[item._id] = item.count;
+  });
+  const askShareMailsSent = mailCountMap.ASK_SHARE || 0;
+  const offerMailsSent = mailCountMap.OFFER_OF_THE_DAY || 0;
+  const peopleMailsSent = mailCountMap.CITY_INDUSTRY_SNAPSHOT || 0;
+  const totalNotificationMails = askShareMailsSent + offerMailsSent + peopleMailsSent;
+
+  const totalShareViews = shareViewsAgg[0]?.totalViews || 0;
 
   const incompleteIds = incompleteDetails.map(d => d._id);
   const totalCompleteProfiles = await User.countDocuments({
@@ -1633,10 +1690,14 @@ const getDashboardStats = async () => {
 
   return {
     totalUsers,
+    totalConnections,
     totalConnectionRequests,
+    totalPendingConnectionRequests: totalConnectionRequests,
     totalLikes,
     totalOffers,
+    totalAskedItems,
     totalSharedItems,
+    totalShareViews,
     totalChatMessages,
     totalCompleteProfiles,
     totalIncompleteProfiles: totalUsers - totalCompleteProfiles,
@@ -1647,8 +1708,14 @@ const getDashboardStats = async () => {
     newCompleteProfilesLast7Days,
     newProfilesCompletionPercentage,
     totalBusinesses,
+    verifiedBusinesses,
+    pendingBusinesses,
     totalOfferClicks,
-    totalReshares
+    totalReshares,
+    totalNotificationMails,
+    askShareMailsSent,
+    offerMailsSent,
+    peopleMailsSent
   };
 };
 
@@ -1686,6 +1753,39 @@ const getStatsTrend = async (statId) => {
           likesCount,
           sharesCount,
           count: likesCount + sharesCount
+        };
+      })
+    );
+    return results;
+  }
+
+  if (statId === 'notification-mails') {
+    const results = await Promise.all(
+      trends.map(async (t) => {
+        const agg = await MailQueue.aggregate([
+          {
+            $match: {
+              status: 'sent',
+              type: { $in: ['ASK_SHARE', 'OFFER_OF_THE_DAY', 'CITY_INDUSTRY_SNAPSHOT'] },
+              $or: [
+                { sentAt: { $gte: t.start, $lte: t.end } },
+                { sentAt: null, createdAt: { $gte: t.start, $lte: t.end } }
+              ]
+            }
+          },
+          { $group: { _id: '$type', count: { $sum: 1 } } }
+        ]);
+        const counts = {};
+        agg.forEach(item => { counts[item._id] = item.count; });
+        const askShareCount = counts.ASK_SHARE || 0;
+        const offersCount = counts.OFFER_OF_THE_DAY || 0;
+        const peopleCount = counts.CITY_INDUSTRY_SNAPSHOT || 0;
+        return {
+          date: t.label,
+          askShareCount,
+          offersCount,
+          peopleCount,
+          count: askShareCount + offersCount + peopleCount
         };
       })
     );
@@ -1784,13 +1884,15 @@ const getStatsTrend = async (statId) => {
           createdAt: { $gte: start, $lte: end }
         });
       case 'connections':
-        return await UserRequests.countDocuments({ createdAt: { $gte: start, $lte: end } });
+        return await UserConnections.countDocuments({ createdAt: { $gte: start, $lte: end } });
       case 'likes':
         return await UserLikes.countDocuments({ createdAt: { $gte: start, $lte: end } });
       case 'offers':
         return await Card.countDocuments({ createdAt: { $gte: start, $lte: end } });
+      case 'asked':
+        return await Post.countDocuments({ ...ASK_POST_FILTER, createdAt: { $gte: start, $lte: end } });
       case 'shared':
-        return await Post.countDocuments({ isApproved: true, createdAt: { $gte: start, $lte: end } });
+        return await Post.countDocuments({ ...SHARE_POST_FILTER, createdAt: { $gte: start, $lte: end } });
       case 'messages':
         return await UserChat.countDocuments({ createdAt: { $gte: start, $lte: end } });
       case 'offer-clicks':

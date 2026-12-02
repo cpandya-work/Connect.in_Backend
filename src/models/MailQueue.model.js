@@ -21,7 +21,7 @@ const mailQueueSchema = new mongoose.Schema({
   },
   type: {
     type: String,
-    enum: ['INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY'],
+    enum: ['INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'],
     required: true,
   },
   scheduledFor: {
