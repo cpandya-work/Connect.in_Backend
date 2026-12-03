@@ -1115,6 +1115,7 @@ const createCard = async (cardData) => {
     description: cardData.description || '',
     logo_image: cardData.logo_image, // Cloudinary URL from file upload
     offer_image: cardData.offer_image || null, // Cloudinary URL from file upload
+    ad_image: cardData.ad_image || null, // Cloudinary URL from file upload
     url: cardData.url.trim(),
     features: cardData.features || [],
     eligibles: cardData.eligibles || [],
@@ -1169,6 +1170,15 @@ const updateCard = async (cardId, updateData, files = null) => {
     updateData.offer_image = offerFile.path;
   }
 
+  // Handle ad_image file upload
+  const adFile = files && files['ad_image'] ? files['ad_image'][0] : null;
+  if (adFile && adFile.path) {
+    if (card.ad_image) {
+      await deleteFromCloudinary(card.ad_image);
+    }
+    updateData.ad_image = adFile.path;
+  }
+
   // Trim string fields if provided
   if (updateData.name) {
     updateData.name = updateData.name.trim();
@@ -1183,6 +1193,9 @@ const updateCard = async (cardId, updateData, files = null) => {
   if (updateData.offer_image !== undefined && (!files || !files['offer_image'])) {
     // Only trim if it's a URL string, not a file upload
     updateData.offer_image = updateData.offer_image ? updateData.offer_image.trim() : null;
+  }
+  if (updateData.ad_image !== undefined && (!files || !files['ad_image'])) {
+    updateData.ad_image = updateData.ad_image ? updateData.ad_image.trim() : null;
   }
   if (updateData.url !== undefined) {
     updateData.url = updateData.url.trim();

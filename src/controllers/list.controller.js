@@ -26,6 +26,47 @@ const resolvePositionName = async (position) => {
   return position.toLowerCase().trim();
 };
 
+const filterEligibleCardsForUser = async (cards, userDetail) => {
+  if (!userDetail) return [];
+
+  let userAge = null;
+  if (userDetail.dateOfBirth) {
+    const birthDate = new Date(userDetail.dateOfBirth);
+    const today = new Date();
+    userAge = today.getFullYear() - birthDate.getFullYear();
+    const m = today.getMonth() - birthDate.getMonth();
+    if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
+      userAge--;
+    }
+  }
+
+  const userCity = userDetail.city?.name?.toLowerCase().trim() || "";
+  const userPosition = await resolvePositionName(userDetail.position);
+
+  return cards.filter((card) => {
+    if (card.targetAgeMin !== null && card.targetAgeMin !== undefined && card.targetAgeMin > 0) {
+      if (userAge === null || userAge < card.targetAgeMin) return false;
+    }
+    if (card.targetAgeMax !== null && card.targetAgeMax !== undefined && card.targetAgeMax > 0) {
+      if (userAge === null || userAge > card.targetAgeMax) return false;
+    }
+
+    if (card.targetCities && card.targetCities.length > 0) {
+      if (!userCity) return false;
+      const normalizedCities = card.targetCities.map(c => c.toLowerCase().trim());
+      if (!normalizedCities.includes(userCity)) return false;
+    }
+
+    if (card.targetPositions && card.targetPositions.length > 0) {
+      if (!userPosition) return false;
+      const normalizedPositions = card.targetPositions.map(p => p.toLowerCase().trim());
+      if (!normalizedPositions.includes(userPosition)) return false;
+    }
+
+    return true;
+  });
+};
+
 
 const listCityCtrl = asyncHandler(async (req, res) => {
   const city = await CityModel.find().sort({ isMetro: -1, name: 1 });
@@ -106,46 +147,7 @@ const listHabitsCtrl = asyncHandler(async (req, res) => {
       return success(res, { cards: [] }, 'cards list fetched');
     }
 
-    // Calculate user age
-    let userAge = null;
-    if (userDetail.dateOfBirth) {
-      const birthDate = new Date(userDetail.dateOfBirth);
-      const today = new Date();
-      userAge = today.getFullYear() - birthDate.getFullYear();
-      const m = today.getMonth() - birthDate.getMonth();
-      if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
-        userAge--;
-      }
-    }
-
-    const userCity = userDetail.city?.name?.toLowerCase().trim() || "";
-    const userPosition = await resolvePositionName(userDetail.position);
-
-    const eligibleCards = cards.filter(card => {
-      // Age check
-      if (card.targetAgeMin !== null && card.targetAgeMin !== undefined && card.targetAgeMin > 0) {
-        if (userAge === null || userAge < card.targetAgeMin) return false;
-      }
-      if (card.targetAgeMax !== null && card.targetAgeMax !== undefined && card.targetAgeMax > 0) {
-        if (userAge === null || userAge > card.targetAgeMax) return false;
-      }
-      
-      // City check
-      if (card.targetCities && card.targetCities.length > 0) {
-        if (!userCity) return false;
-        const normalizedCities = card.targetCities.map(c => c.toLowerCase().trim());
-        if (!normalizedCities.includes(userCity)) return false;
-      }
-      
-      // Position check
-      if (card.targetPositions && card.targetPositions.length > 0) {
-        if (!userPosition) return false;
-        const normalizedPositions = card.targetPositions.map(p => p.toLowerCase().trim());
-        if (!normalizedPositions.includes(userPosition)) return false;
-      }
-      
-      return true;
-    });
+    const eligibleCards = await filterEligibleCardsForUser(cards, userDetail);
 
     // Shuffle the eligible cards randomly using Fisher-Yates algorithm
     for (let i = eligibleCards.length - 1; i > 0; i--) {
@@ -196,48 +198,7 @@ const getPopupOfferCtrl = asyncHandler(async (req, res) => {
   }
 
   // 5. Filter eligible offers
-  const eligibleOffers = [];
-  
-  // Calculate user age
-  let userAge = null;
-  if (userDetail.dateOfBirth) {
-    const birthDate = new Date(userDetail.dateOfBirth);
-    const today = new Date();
-    userAge = today.getFullYear() - birthDate.getFullYear();
-    const m = today.getMonth() - birthDate.getMonth();
-    if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
-      userAge--;
-    }
-  }
-
-  const userCity = userDetail.city?.name?.toLowerCase().trim() || "";
-  const userPosition = await resolvePositionName(userDetail.position);
-
-  for (const card of cards) {
-    // Age check
-    if (card.targetAgeMin !== null && card.targetAgeMin !== undefined && card.targetAgeMin > 0) {
-      if (userAge === null || userAge < card.targetAgeMin) continue;
-    }
-    if (card.targetAgeMax !== null && card.targetAgeMax !== undefined && card.targetAgeMax > 0) {
-      if (userAge === null || userAge > card.targetAgeMax) continue;
-    }
-    
-    // City check
-    if (card.targetCities && card.targetCities.length > 0) {
-      if (!userCity) continue;
-      const normalizedCities = card.targetCities.map(c => c.toLowerCase().trim());
-      if (!normalizedCities.includes(userCity)) continue;
-    }
-    
-    // Position check
-    if (card.targetPositions && card.targetPositions.length > 0) {
-      if (!userPosition) continue;
-      const normalizedPositions = card.targetPositions.map(p => p.toLowerCase().trim());
-      if (!normalizedPositions.includes(userPosition)) continue;
-    }
-    
-    eligibleOffers.push(card);
-  }
+  const eligibleOffers = await filterEligibleCardsForUser(cards, userDetail);
 
   if (eligibleOffers.length === 0) {
     return success(res, { showPopup: false, offer: null }, 'No eligible offers found for this user');
@@ -283,6 +244,54 @@ const getPopupOfferCtrl = asyncHandler(async (req, res) => {
 
   // Return the selected offer
   return success(res, { showPopup: true, offer: selectedOffer }, 'Eligible offer fetched successfully');
+});
+
+/**
+ * Get an eligible popup-enabled offer for inline Ask-Share and Profile placements.
+ * Supports both authenticated users (targeted by age/city/position) and guests.
+ */
+const getFeaturedOfferCtrl = asyncHandler(async (req, res) => {
+  const cards = await CardModel.find({ isActive: true, showInPopup: { $ne: false } }).lean();
+  if (cards.length === 0) {
+    return success(res, { offer: null }, 'No active offers available');
+  }
+
+  let eligibleOffers = [];
+  if (req.user) {
+    const user = await req.user.populate({
+      path: 'userDetailId',
+      populate: { path: 'city', select: 'name' }
+    });
+    const userDetail = user?.userDetailId;
+    if (userDetail) {
+      eligibleOffers = await filterEligibleCardsForUser(cards, userDetail);
+    }
+  } else {
+    eligibleOffers = cards.filter((card) => {
+      const hasAgeTarget = (card.targetAgeMin !== null && card.targetAgeMin !== undefined && card.targetAgeMin > 0)
+        || (card.targetAgeMax !== null && card.targetAgeMax !== undefined && card.targetAgeMax > 0);
+      const hasCityTarget = Array.isArray(card.targetCities) && card.targetCities.length > 0;
+      const hasPositionTarget = Array.isArray(card.targetPositions) && card.targetPositions.length > 0;
+      return !hasAgeTarget && !hasCityTarget && !hasPositionTarget;
+    });
+    if (eligibleOffers.length === 0) {
+      eligibleOffers = cards;
+    }
+  }
+
+  if (eligibleOffers.length === 0) {
+    return success(res, { offer: null }, 'No eligible offers found');
+  }
+
+  // Prefer offers that have an ad_image configured; fall back to all eligible popup offers
+  const offersWithAdImage = eligibleOffers.filter((offer) => Boolean(offer.ad_image));
+  const pool = offersWithAdImage.length > 0 ? offersWithAdImage : eligibleOffers;
+
+  const selectedOffer = pool[Math.floor(Math.random() * pool.length)];
+
+  CardModel.updateOne({ _id: selectedOffer._id }, { $inc: { views: 1 } }).exec().catch(() => {});
+
+  return success(res, { offer: selectedOffer }, 'Featured offer fetched successfully');
 });
 
 const clickCardCtrl = asyncHandler(async (req, res) => {
@@ -345,6 +354,7 @@ module.exports = {
   listSportCtrl,
   listPositionsCtrl,
   getPopupOfferCtrl,
+  getFeaturedOfferCtrl,
   clickCardCtrl,
   listBusinessCategoriesCtrl,
   listOfferCategoriesCtrl,

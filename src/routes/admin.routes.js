@@ -280,10 +280,10 @@ router.get('/cards/:id', getCardByIdCtrl);
 router.post('/cards/test-email', testCardEmailCtrl);
 
 // POST /api/admin/cards - Requires logo_image file upload (uploaded to Cloudinary automatically)
-router.post('/cards', uploadCardLogo.fields([{ name: 'logo_image', maxCount: 1 }, { name: 'offer_image', maxCount: 1 }]), createCardCtrl);
+router.post('/cards', uploadCardLogo.fields([{ name: 'logo_image', maxCount: 1 }, { name: 'offer_image', maxCount: 1 }, { name: 'ad_image', maxCount: 1 }]), createCardCtrl);
 
 // PUT /api/admin/cards/:id - Can accept image file or logo_image URL
-router.put('/cards/:id', uploadCardLogo.fields([{ name: 'logo_image', maxCount: 1 }, { name: 'offer_image', maxCount: 1 }]), updateCardCtrl);
+router.put('/cards/:id', uploadCardLogo.fields([{ name: 'logo_image', maxCount: 1 }, { name: 'offer_image', maxCount: 1 }, { name: 'ad_image', maxCount: 1 }]), updateCardCtrl);
 
 // GET /api/admin/settings/popup
 router.get('/settings/popup', getPopupSettingCtrl);

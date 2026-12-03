@@ -48,6 +48,11 @@ const cardSchema = new mongoose.Schema({
     trim: true,
     default: null
   },
+  ad_image: {
+    type: String,
+    trim: true,
+    default: null
+  },
   clicks: {
     type: Number,
     default: 0

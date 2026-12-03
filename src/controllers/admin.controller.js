@@ -693,6 +693,7 @@ const parseArrayField = (field) => {
 const createCardCtrl = asyncHandler(async (req, res) => {
   const logoFile = req.files && req.files['logo_image'] ? req.files['logo_image'][0] : null;
   const offerFile = req.files && req.files['offer_image'] ? req.files['offer_image'][0] : null;
+  const adFile = req.files && req.files['ad_image'] ? req.files['ad_image'][0] : null;
 
   // Image file is required for card creation
   if (!logoFile || !logoFile.path) {
@@ -713,6 +714,7 @@ const createCardCtrl = asyncHandler(async (req, res) => {
     ...req.body,
     logo_image: logoFile.path, // Cloudinary URL
     offer_image: offerFile ? offerFile.path : null, // Cloudinary URL
+    ad_image: adFile ? adFile.path : null, // Cloudinary URL
     features: features, // Parsed array
     eligibles: eligibles, // Parsed array
     targetCities: targetCities,
@@ -744,12 +746,16 @@ const updateCardCtrl = asyncHandler(async (req, res) => {
   const updateData = { ...req.body };
   const logoFile = req.files && req.files['logo_image'] ? req.files['logo_image'][0] : null;
   const offerFile = req.files && req.files['offer_image'] ? req.files['offer_image'][0] : null;
+  const adFile = req.files && req.files['ad_image'] ? req.files['ad_image'][0] : null;
 
   if (logoFile && logoFile.path) {
     updateData.logo_image = logoFile.path;
   }
   if (offerFile && offerFile.path) {
     updateData.offer_image = offerFile.path;
+  }
+  if (adFile && adFile.path) {
+    updateData.ad_image = adFile.path;
   }
 
   // Parse array fields if provided
