@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const mailQueueSchema = new mongoose.Schema({
+  userId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'UserDetail',
+    default: null,
+  },
   recipient: {
     type: String,
     required: true,

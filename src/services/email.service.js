@@ -1,22 +1,103 @@
 const nodemailer = require('nodemailer');
+const crypto = require('crypto');
 
 // ─── Transporter ────────────────────────────────────────────────────────────
 
-const createTransporter = () =>
-  nodemailer.createTransport({
+// Scheduled mailers that route through the dedicated secondary SMTP provider (MAILER_SMTP_*)
+const SCHEDULED_MAILER_TYPES = ['CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
+
+const isScheduledMailerType = (type) => SCHEDULED_MAILER_TYPES.includes(type);
+
+const getSmtpConfig = (useScheduledSmtp = false) => {
+  if (useScheduledSmtp && process.env.MAILER_SMTP_HOST) {
+    return {
+      host: process.env.MAILER_SMTP_HOST,
+      port: parseInt(process.env.MAILER_SMTP_PORT || '587', 10),
+      secure: process.env.MAILER_SMTP_SECURE === 'true',
+      user: process.env.MAILER_SMTP_USER,
+      pass: process.env.MAILER_SMTP_PASS,
+      from: `"Connect" <${process.env.MAILER_SMTP_FROM || process.env.MAILER_SMTP_USER}>`,
+      provider: 'scheduled-mailer',
+    };
+  }
+  return {
     host: process.env.SMTP_HOST,
     port: parseInt(process.env.SMTP_PORT || '587', 10),
     secure: process.env.SMTP_SECURE === 'true', // true for 465, false for 587
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS,
+    from: `"Connect" <${process.env.SMTP_FROM || process.env.SMTP_USER}>`,
+    provider: 'default',
+  };
+};
+
+const createTransporter = (useScheduledSmtp = false) => {
+  const cfg = getSmtpConfig(useScheduledSmtp);
+  return nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
     auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
+      user: cfg.user,
+      pass: cfg.pass,
     },
   });
+};
 
-const FROM = `"Connect" <${process.env.SMTP_FROM || process.env.SMTP_USER}>`;
 const APP_URL = process.env.APP_URL || 'https://connect.in';
 const IMAGE_BASE_URL = process.env.BACKEND_URL || 'https://api.connect.in';
 const UNSUBSCRIBE_URL = process.env.UNSUBSCRIBE_URL || 'https://www.connect.in';
+const EMAIL_TRACK_SECRET = process.env.JWT_SECRET || 'connect-email-tracking-secret';
+
+const signEmailTrackPayload = ({ userId, type, mailId = '', ts = '' }) => {
+  const payload = `${String(userId || '')}:${String(type || '')}:${String(mailId || '')}:${String(ts || '')}`;
+  return crypto.createHmac('sha256', EMAIL_TRACK_SECRET).update(payload).digest('hex').slice(0, 32);
+};
+
+const verifyEmailTrackSignature = ({ userId, type, mailId = '', ts = '', sig = '' }) => {
+  if (!userId || !type || !sig) return false;
+  const expected = signEmailTrackPayload({ userId, type, mailId, ts });
+  const a = Buffer.from(String(sig), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
+const buildEmailOpenPixelUrl = ({ userId, type, mailId = '', ts = Date.now() }) => {
+  if (!userId || !type) return '';
+  const uid = String(userId);
+  const mid = mailId ? String(mailId) : '';
+  const timestamp = String(ts);
+  const sig = signEmailTrackPayload({ userId: uid, type, mailId: mid, ts: timestamp });
+  const params = new URLSearchParams({
+    userId: uid,
+    type,
+    ts: timestamp,
+    sig,
+  });
+  if (mid) {
+    params.set('mailId', mid);
+  }
+  return `${IMAGE_BASE_URL}/api/list/email-open?${params.toString()}`;
+};
+
+const renderTrackingPixelHtml = (trackingPixelUrl) => {
+  if (!trackingPixelUrl) return '';
+  return `<img src="${trackingPixelUrl}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;margin:0;padding:0;opacity:0;" />`;
+};
+
+const appendTrackingPixelToHtml = (html, trackingPixelUrl) => {
+  if (!html || !trackingPixelUrl) return html;
+  if (html.includes('/api/list/email-open')) return html;
+  const pixel = renderTrackingPixelHtml(trackingPixelUrl);
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${pixel}</body>`);
+  }
+  if (/<\/html>/i.test(html)) {
+    return html.replace(/<\/html>/i, `${pixel}</html>`);
+  }
+  return `${html}${pixel}`;
+};
 
 const makeAbsoluteUrl = (url) => {
   if (!url) return '';
@@ -32,32 +113,41 @@ const makeAbsoluteUrl = (url) => {
 
 // ─── Core sender ─────────────────────────────────────────────────────────────
 
-const sendEmail = async (to, subject, html) => {
+const sendEmail = async (to, subject, html, options = {}) => {
+  const { useScheduledSmtp = false, throwOnError = false } = options;
   if (!to) {
     console.log(`[Email] Skipped sending "${subject}" — Recipient email is missing.`);
     return;
   }
-  if (!process.env.SMTP_HOST) {
-    console.log(`[Email] Skipped sending "${subject}" to ${to} — SMTP_HOST is not configured in .env.`);
+  const cfg = getSmtpConfig(useScheduledSmtp);
+  if (!cfg.host) {
+    const msg = `SMTP host is not configured in .env for ${cfg.provider} provider.`;
+    console.log(`[Email] Skipped sending "${subject}" to ${to} — ${msg}`);
+    if (throwOnError) {
+      throw new Error(msg);
+    }
     return;
   }
   try {
-    const transporter = createTransporter();
+    const transporter = createTransporter(useScheduledSmtp);
     await transporter.sendMail({
-      from: FROM,
+      from: cfg.from,
       to,
       subject,
       html
     });
-    console.log(`[Email SUCCESS] Sent "${subject}" to ${to}`);
+    console.log(`[Email SUCCESS][${cfg.provider}] Sent "${subject}" to ${to}`);
   } catch (err) {
-    console.error(`[Email ERROR] Failed to send "${subject}" to ${to}:`, err.message);
+    console.error(`[Email ERROR][${cfg.provider}] Failed to send "${subject}" to ${to}:`, err.message);
+    if (throwOnError) {
+      throw err;
+    }
   }
 };
 
 // ─── Base template wrapper ───────────────────────────────────────────────────
 
-const baseTemplate = (bodyContent) => `
+const baseTemplate = (bodyContent, trackingPixelUrl = '') => `
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -94,6 +184,7 @@ const baseTemplate = (bodyContent) => `
                 To unsubscribe from promotional emails,
                 <a href="${UNSUBSCRIBE_URL}" style="color:#EC7523;text-decoration:none;">click here</a>.
               </p>
+              ${renderTrackingPixelHtml(trackingPixelUrl)}
             </td>
           </tr>
 
@@ -401,41 +492,144 @@ const sendBulkHtmlEmail = async (recipients, subject, htmlContent) => {
   return { sent, skipped };
 };
 
-// ─── 6. Scheduled Mailers Templates ──────────────────────────────────────────
+// ─── 6. Scheduled & Incomplete Profile Stage Mailer Templates ───────────────────
 
-const renderIncompleteProfileEmailHtml = (fullName, customBodyTemplate) => {
-  if (customBodyTemplate) {
-    const resolvedBody = customBodyTemplate
-      .replace(/{name}/g, fullName)
-      .replace(/{fullName}/g, fullName);
-    return baseTemplate(`
-      ${resolvedBody}
-      ${ctaButton(APP_URL, 'Complete Profile Now →')}
-    `);
+const INCOMPLETE_PROFILE_STAGE_TEMPLATES = {
+  email_verified: {
+    subject: 'Welcome! Complete Your Basic Profile on Connect India 🚀',
+    ctaLabel: 'Complete Basic Profile →',
+    renderDefaultInner: (fullName) => `
+      <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Your email is verified${fullName && fullName !== 'User' ? `, ${fullName}` : ''}! 🎉</h2>
+      <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
+        Thanks for verifying your email on Connect India. You're just one quick step away — add your basic profile details so professionals and businesses in your city can start discovering you.
+      </p>
+      <table width="100%" cellpadding="0" cellspacing="0" style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;margin-bottom:24px;">
+        <tr>
+          <td style="padding:20px 24px;">
+            <p style="margin:0 0 12px;color:#081332;font-weight:600;font-size:14px;">Quick steps to set up your basic profile:</p>
+            <ul style="margin:0;padding-left:18px;color:#6b7280;font-size:14px;line-height:2;">
+              <li>Add your Full Name or Business Name</li>
+              <li>Choose your City & Pincode</li>
+              <li>Select your Industry & Current Role</li>
+            </ul>
+          </td>
+        </tr>
+      </table>
+    `
+  },
+  basic_profile: {
+    subject: 'Great Start, {name}! Finish Your Connect India Profile ✨',
+    ctaLabel: 'Finish My Profile →',
+    renderDefaultInner: (fullName) => `
+      <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">You're almost there, ${fullName}! ✨</h2>
+      <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
+        Great job completing your basic profile on Connect India! Take a moment to finish the remaining details and unlock 3x higher visibility, tailored network matches, and Ask & Share recommendations.
+      </p>
+      <table width="100%" cellpadding="0" cellspacing="0" style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;margin-bottom:24px;">
+        <tr>
+          <td style="padding:20px 24px;">
+            <p style="margin:0 0 12px;color:#081332;font-weight:600;font-size:14px;">Complete these final details:</p>
+            <ul style="margin:0;padding-left:18px;color:#6b7280;font-size:14px;line-height:2;">
+              <li>Upload a professional Profile Photo</li>
+              <li>Add your Position & Company details</li>
+              <li>Select your Hobbies, Interests & Skills</li>
+            </ul>
+          </td>
+        </tr>
+      </table>
+    `
+  },
+  incomplete_profile: {
+    subject: 'Action Required: Complete your Connect India profile! 🚀',
+    ctaLabel: 'Complete Profile Now →',
+    renderDefaultInner: (fullName) => `
+      <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Complete your profile, ${fullName}! 🚀</h2>
+      <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
+        We noticed that your profile is incomplete. Completing your profile helps you gain 3x more professional visibility, connect with people in your industry, and get discovered by top companies.
+      </p>
+      <table width="100%" cellpadding="0" cellspacing="0" style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;margin-bottom:24px;">
+        <tr>
+          <td style="padding:20px 24px;">
+            <p style="margin:0 0 12px;color:#081332;font-weight:600;font-size:14px;">Here is what's missing on your profile:</p>
+            <ul style="margin:0;padding-left:18px;color:#6b7280;font-size:14px;line-height:2;">
+              <li>Add a professional Profile Image</li>
+              <li>Select your City & Industry</li>
+              <li>Add your current Position & Company</li>
+              <li>Specify your Hobbies, Interests, & Skills</li>
+            </ul>
+          </td>
+        </tr>
+      </table>
+    `
   }
-  return baseTemplate(`
-    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Complete your profile, ${fullName}! 🚀</h2>
-    <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
-      We noticed that your profile is incomplete. Completing your profile helps you gain 3x more professional visibility, connect with people in your industry, and get discovered by top companies.
-    </p>
-    <table width="100%" cellpadding="0" cellspacing="0" style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;margin-bottom:24px;">
-      <tr>
-        <td style="padding:20px 24px;">
-          <p style="margin:0 0 12px;color:#081332;font-weight:600;font-size:14px;">Here is what's missing on your profile:</p>
-          <ul style="margin:0;padding-left:18px;color:#6b7280;font-size:14px;line-height:2;">
-            <li>Add a professional Profile Image</li>
-            <li>Select your City & Industry</li>
-            <li>Add your current Position & Company</li>
-            <li>Specify your Hobbies, Interests, & Skills</li>
-          </ul>
-        </td>
-      </tr>
-    </table>
-    ${ctaButton(APP_URL, 'Complete Profile Now →')}
-  `);
 };
 
-const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTemplate) => {
+const replaceNamePlaceholders = (text, fullName) => {
+  const safeName = fullName || 'User';
+  return String(text || '')
+    .replace(/\{\{\s*name\s*\}\}/gi, safeName)
+    .replace(/\{name\}/gi, safeName)
+    .replace(/\{fullName\}/gi, safeName);
+};
+
+const renderIncompleteProfileStageEmailHtml = (stage = 'incomplete_profile', fullName = 'User', customBodyTemplate = '', trackingPixelUrl = '') => {
+  const cfg = INCOMPLETE_PROFILE_STAGE_TEMPLATES[stage] || INCOMPLETE_PROFILE_STAGE_TEMPLATES.incomplete_profile;
+  if (customBodyTemplate && customBodyTemplate.trim()) {
+    const resolvedBody = replaceNamePlaceholders(customBodyTemplate.trim(), fullName);
+    if (resolvedBody.includes('<!DOCTYPE') || resolvedBody.includes('<html')) {
+      return appendTrackingPixelToHtml(resolvedBody, trackingPixelUrl);
+    }
+    const formattedBody = (resolvedBody.includes('<p') || resolvedBody.includes('<div') || resolvedBody.includes('<h') || resolvedBody.includes('<ul') || resolvedBody.includes('<table') || resolvedBody.includes('<br'))
+      ? resolvedBody
+      : resolvedBody.split('\n').map(line => line.trim() ? `<p style="margin:0 0 12px 0;color:#495057;font-size:15px;line-height:1.7;">${line}</p>` : '<br/>').join('');
+    return baseTemplate(`
+      ${formattedBody}
+      ${ctaButton(APP_URL, cfg.ctaLabel)}
+    `, trackingPixelUrl);
+  }
+
+  return baseTemplate(`
+    ${cfg.renderDefaultInner(fullName || 'User')}
+    ${ctaButton(APP_URL, cfg.ctaLabel)}
+  `, trackingPixelUrl);
+};
+
+const sendIncompleteProfileStageEmails = async (recipients, stage = 'incomplete_profile', customSubject = '', customBodyTemplate = '') => {
+  if (!recipients || recipients.length === 0) return { sent: 0, skipped: 0 };
+
+  const cfg = INCOMPLETE_PROFILE_STAGE_TEMPLATES[stage] || INCOMPLETE_PROFILE_STAGE_TEMPLATES.incomplete_profile;
+  const rawSubject = (customSubject && customSubject.trim()) ? customSubject.trim() : cfg.subject;
+
+  let sent = 0;
+  let skipped = 0;
+  const BATCH_SIZE = 50;
+
+  for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+    const batch = recipients.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (recipient) => {
+        if (!recipient.email) { skipped++; return; }
+        try {
+          const name = recipient.fullName || 'User';
+          const resolvedSubject = replaceNamePlaceholders(rawSubject, name);
+          const html = renderIncompleteProfileStageEmailHtml(stage, name, customBodyTemplate);
+          await sendEmail(recipient.email, resolvedSubject, html);
+          sent++;
+        } catch (err) {
+          console.error(`[Email] Stage (${stage}) send failed for ${recipient.email}:`, err.message);
+          skipped++;
+        }
+      })
+    );
+  }
+
+  return { sent, skipped };
+};
+
+const renderIncompleteProfileEmailHtml = (fullName, customBodyTemplate, trackingPixelUrl = '') =>
+  renderIncompleteProfileStageEmailHtml('incomplete_profile', fullName, customBodyTemplate, trackingPixelUrl);
+
+const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTemplate, trackingPixelUrl = '') => {
   let matchesHtml = '';
   if (matches && matches.length > 0) {
     matchesHtml = `
@@ -468,7 +662,7 @@ const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTempla
     return baseTemplate(`
       ${resolvedBody}
       ${ctaButton(APP_URL, 'Explore Network →')}
-    `);
+    `, trackingPixelUrl);
   }
 
   return baseTemplate(`
@@ -479,10 +673,10 @@ const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTempla
     </p>
     ${matchesHtml}
     ${ctaButton(APP_URL, 'Explore Network →')}
-  `);
+  `, trackingPixelUrl);
 };
 
-const renderOfferOfTheDayEmailHtml = (fullName, offer, customBodyTemplate) => {
+const renderOfferOfTheDayEmailHtml = (fullName, offer, customBodyTemplate, trackingPixelUrl = '') => {
   const logoUrl = makeAbsoluteUrl(offer.logo_image);
   const imageUrl = makeAbsoluteUrl(offer.offer_image);
 
@@ -599,13 +793,13 @@ const renderOfferOfTheDayEmailHtml = (fullName, offer, customBodyTemplate) => {
       .replace(/{offer_url}/g, offer.url || `${APP_URL}/offer`);
 
     if (resolvedBody.includes('<!DOCTYPE') || resolvedBody.includes('<html')) {
-      return resolvedBody;
+      return appendTrackingPixelToHtml(resolvedBody, trackingPixelUrl);
     }
 
     return baseTemplate(`
       ${resolvedBody}
       ${ctaButton(offer.url || `${APP_URL}/offer`, 'Get This Offer →')}
-    `);
+    `, trackingPixelUrl);
   }
 
   return baseTemplate(`
@@ -634,10 +828,10 @@ const renderOfferOfTheDayEmailHtml = (fullName, offer, customBodyTemplate) => {
     </table>
 
     ${ctaButton(offer.url || `${APP_URL}/offer`, 'Get This Offer →')}
-  `);
+  `, trackingPixelUrl);
 };
 
-const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate) => {
+const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate, trackingPixelUrl = '') => {
   let postsHtml = '';
   if (posts && posts.length > 0) {
     postsHtml = `
@@ -680,13 +874,13 @@ const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate) => {
     }
 
     if (resolvedBody.includes('<!DOCTYPE') || resolvedBody.includes('<html')) {
-      return resolvedBody;
+      return appendTrackingPixelToHtml(resolvedBody, trackingPixelUrl);
     }
 
     return baseTemplate(`
       ${resolvedBody}
       ${ctaButton(`${APP_URL}/ask`, 'Explore Ask & Share →')}
-    `);
+    `, trackingPixelUrl);
   }
 
   return baseTemplate(`
@@ -699,7 +893,7 @@ const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate) => {
     ${postsHtml}
 
     ${ctaButton(`${APP_URL}/ask`, 'Explore All Questions & Shares →')}
-  `);
+  `, trackingPixelUrl);
 };
 
 // ─── Email Verification OTP ─────────────────────────────────────────────────
@@ -740,6 +934,12 @@ const sendEmailOtpCode = async (email, otp) => {
 
 module.exports = {
   sendEmail,
+  SCHEDULED_MAILER_TYPES,
+  isScheduledMailerType,
+  getSmtpConfig,
+  buildEmailOpenPixelUrl,
+  verifyEmailTrackSignature,
+  appendTrackingPixelToHtml,
   baseTemplate,
   sendRegistrationEmail,
   sendVerificationEmail,
@@ -753,6 +953,10 @@ module.exports = {
   sendAnswerRepliedEmail,
   sendBulkHtmlEmail,
   renderIncompleteProfileEmailHtml,
+  renderIncompleteProfileStageEmailHtml,
+  sendIncompleteProfileStageEmails,
+  INCOMPLETE_PROFILE_STAGE_TEMPLATES,
+  replaceNamePlaceholders,
   renderCityIndustrySnapshotEmailHtml,
   renderOfferOfTheDayEmailHtml,
   renderAskShareEmailHtml,

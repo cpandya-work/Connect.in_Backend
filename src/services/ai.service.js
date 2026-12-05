@@ -2,6 +2,7 @@ const axios = require('axios');
 const UserDetail = require('../models/UserDetail.model');
 const User = require('../models/User.model');
 const City = require('../models/City.model');
+const Interest = require('../models/Interest.model');
 
 /**
  * Automatically formulate a concise, clear question using AI for every ask or share submission
@@ -462,9 +463,137 @@ function rankProfilesByAiProfileMatch(loggedInUserDetail, candidateProfiles) {
   }));
 }
 
+const FALLBACK_INTEREST_KEYWORDS = [
+  { interest: 'Reading', keywords: ['book', 'books', 'reading', 'novel', 'author', 'literature'] },
+  { interest: 'Startups', keywords: ['startup', 'startups', 'founder', 'pitch', 'funding', 'investor', 'saas', 'mvp', 'bootstrapped'] },
+  { interest: 'Technology', keywords: ['software', 'app', 'website', 'coding', 'developer', 'tech', 'cloud', 'api', 'react', 'node', 'python', 'ai'] },
+  { interest: 'Marketing', keywords: ['marketing', 'seo', 'branding', 'social media', 'ads', 'campaign', 'growth', 'd2c', 'digital marketing'] },
+  { interest: 'Finance', keywords: ['finance', 'investment', 'investing', 'stock', 'mutual fund', 'tax', 'gst', 'loan', 'accounting', 'budget'] },
+  { interest: 'Career', keywords: ['job', 'career', 'resume', 'interview', 'hiring', 'salary', 'promotion', 'freelance', 'internship'] },
+  { interest: 'Business', keywords: ['business', 'vendor', 'b2b', 'client', 'sales', 'partnership', 'company', 'enterprise', 'retail'] },
+  { interest: 'Health & Fitness', keywords: ['health', 'fitness', 'gym', 'diet', 'workout', 'yoga', 'mental health', 'doctor', 'nutrition'] },
+  { interest: 'Travel', keywords: ['travel', 'trip', 'vacation', 'flight', 'hotel', 'tourism', 'itinerary', 'visa'] },
+  { interest: 'Real Estate', keywords: ['real estate', 'property', 'flat', 'apartment', 'rent', 'broker', 'home loan'] },
+  { interest: 'Education', keywords: ['course', 'college', 'university', 'exam', 'degree', 'learning', 'training', 'certification', 'study'] },
+  { interest: 'Food', keywords: ['food', 'restaurant', 'cafe', 'recipe', 'catering', 'cooking', 'dining'] },
+];
+
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeTaggedInterests(rawTags, availableInterests = []) {
+  const canonicalMap = new Map(
+    availableInterests.map(name => [name.toLowerCase(), name])
+  );
+  const seen = new Set();
+  const result = [];
+
+  for (const tag of rawTags) {
+    if (typeof tag !== 'string') continue;
+    const trimmed = tag.trim().slice(0, 40);
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    const canonical = canonicalMap.get(key) || trimmed;
+    const canonicalKey = canonical.toLowerCase();
+    if (!seen.has(canonicalKey)) {
+      seen.add(canonicalKey);
+      result.push(canonical);
+      if (result.length >= 2) break;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Automatically detect 1-2 interest tags for an Ask/Share post when none were chosen by the user.
+ */
+async function autoTagPostInterests(postText, postType = 'ask') {
+  const text = (postText || '').trim();
+  if (!text) return [];
+
+  let availableInterests = [];
+  try {
+    const docs = await Interest.find({ isActive: true }).select('name -_id').lean();
+    availableInterests = Array.from(
+      new Set(docs.map(d => (d.name || '').trim()).filter(Boolean))
+    );
+  } catch (dbErr) {
+    console.error('Error loading master interests for auto-tagging:', dbErr.message);
+  }
+
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (apiKey && apiKey.startsWith('sk-')) {
+    try {
+      const listInstruction = availableInterests.length > 0
+        ? `Available platform interests: ${JSON.stringify(availableInterests)}. Prefer selecting 1 to 2 exact matches from this list whenever applicable. Only if none in the list fit the post topic, suggest 1 to 2 concise Title Case broad interest tags (e.g. "Startups", "Technology", "Marketing", "Finance", "Career", "Business", "Health & Fitness").`
+        : 'Suggest 1 to 2 concise Title Case broad interest tags that best fit the post topic (e.g. "Startups", "Technology", "Marketing", "Finance", "Career", "Business").';
+
+      const response = await axios.post(
+        'https://api.openai.com/v1/chat/completions',
+        {
+          model: 'gpt-4o-mini',
+          messages: [
+            {
+              role: 'system',
+              content: `You categorize community ${postType} posts for Connect.in by interest topics. ${listInstruction} Return ONLY a valid JSON array of 1 to 2 strings (e.g. ["Marketing", "Startups"]). No markdown or extra text.`
+            },
+            { role: 'user', content: text.slice(0, 1200) }
+          ],
+          max_tokens: 60,
+          temperature: 0.2
+        },
+        {
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 6000
+        }
+      );
+
+      const rawContent = response.data?.choices?.[0]?.message?.content?.trim() || '';
+      const jsonMatch = rawContent.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(parsed)) {
+          const normalized = normalizeTaggedInterests(parsed, availableInterests);
+          if (normalized.length > 0) return normalized;
+        }
+      }
+    } catch (err) {
+      console.error('OpenAI interest auto-tagging error:', err.message);
+    }
+  }
+
+  // Offline / fallback keyword matching
+  const matched = [];
+  for (const name of availableInterests) {
+    const pattern = new RegExp(`\\b${escapeRegex(name)}\\b`, 'i');
+    if (pattern.test(text)) {
+      matched.push(name);
+    }
+  }
+
+  if (matched.length === 0) {
+    for (const entry of FALLBACK_INTEREST_KEYWORDS) {
+      const hasHit = entry.keywords.some(kw =>
+        new RegExp(`\\b${escapeRegex(kw)}\\b`, 'i').test(text)
+      );
+      if (hasHit) {
+        matched.push(entry.interest);
+      }
+    }
+  }
+
+  return normalizeTaggedInterests(matched, availableInterests);
+}
+
 module.exports = {
   generateAiQuestion,
   generateAiAnswer,
+  autoTagPostInterests,
   recommendPeopleAndBusinesses,
   rankProfilesByAiProfileMatch
 };

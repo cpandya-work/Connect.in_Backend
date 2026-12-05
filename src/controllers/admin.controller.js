@@ -71,6 +71,8 @@ const {
   unverifyBouncedEmails,
   getStageIncompleteUserMobiles,
   getStageIncompleteCounts,
+  getIncompleteProfileEmailCount,
+  getIncompleteProfileEmailUsers,
 } = require('../services/admin.service');
 const { createSkillSchema, updateSkillSchema } = require('../validators/skill.validator');
 const { createPositionSchema, updatePositionSchema } = require('../validators/position.validator');
@@ -798,7 +800,7 @@ const deleteCardCtrl = asyncHandler(async (req, res) => {
  */
 const getCardClicksCtrl = asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const { days } = req.query;
+  const { days, source } = req.query;
   if (!mongoose.Types.ObjectId.isValid(id)) {
     return res.status(400).json({ success: false, message: 'Invalid Card ID' });
   }
@@ -809,6 +811,11 @@ const getCardClicksCtrl = asyncHandler(async (req, res) => {
   }
 
   const matchQuery = { cardId: new mongoose.Types.ObjectId(id) };
+  if (source === 'ad') {
+    matchQuery.source = 'ad';
+  } else if (source === 'offer') {
+    matchQuery.source = { $ne: 'ad' };
+  }
   if (days && days !== 'all') {
     const numDays = parseInt(days, 10);
     if (!isNaN(numDays)) {
@@ -1589,6 +1596,75 @@ const sendTestIncompleteSmsCtrl = asyncHandler(async (req, res) => {
   success(res, result, `Test SMS sent successfully to ${phoneNumber}`);
 });
 
+const VALID_INCOMPLETE_EMAIL_STAGES = ['email_verified', 'basic_profile', 'incomplete_profile'];
+
+/**
+ * Get count of users matching an incomplete profile email stage & activity window
+ * Query: stage ('email_verified' | 'basic_profile' | 'incomplete_profile'), days ('7' | '15' | '30' | '45' | 'all')
+ */
+const getIncompleteProfileEmailCountCtrl = asyncHandler(async (req, res) => {
+  const { stage = 'incomplete_profile', days = 'all' } = req.query;
+  if (!VALID_INCOMPLETE_EMAIL_STAGES.includes(stage)) {
+    return res.status(400).json({ success: false, message: 'Invalid stage parameter' });
+  }
+  const count = await getIncompleteProfileEmailCount(stage, days);
+  success(res, { count }, 'Incomplete profile email user count retrieved');
+});
+
+/**
+ * Broadcast stage-specific incomplete profile email
+ * Body: { stage, days, subject, htmlContent }
+ */
+const sendIncompleteProfileEmailBroadcastCtrl = asyncHandler(async (req, res) => {
+  const { stage = 'incomplete_profile', days = 'all', subject = '', htmlContent = '' } = req.body;
+  if (!VALID_INCOMPLETE_EMAIL_STAGES.includes(stage)) {
+    return res.status(400).json({ success: false, message: 'Invalid stage parameter' });
+  }
+  if (!process.env.SMTP_HOST) {
+    return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
+  }
+
+  const recipients = await getIncompleteProfileEmailUsers(stage, days);
+  if (recipients.length === 0) {
+    return res.status(200).json({ success: true, data: { sent: 0, skipped: 0 }, message: 'No users found matching the selected stage' });
+  }
+
+  const { sendIncompleteProfileStageEmails } = require('../services/email.service');
+  const result = await sendIncompleteProfileStageEmails(recipients, stage, subject, htmlContent);
+  success(res, result, `Email broadcast sent to ${result.sent} user${result.sent !== 1 ? 's' : ''}`);
+});
+
+/**
+ * Send test stage-specific incomplete profile email
+ * Body: { email, stage, subject, htmlContent }
+ */
+const sendTestIncompleteProfileEmailCtrl = asyncHandler(async (req, res) => {
+  const { email, stage = 'incomplete_profile', subject = '', htmlContent = '' } = req.body;
+  if (!email || !email.trim()) {
+    return res.status(400).json({ success: false, message: 'Test email address is required' });
+  }
+  if (!VALID_INCOMPLETE_EMAIL_STAGES.includes(stage)) {
+    return res.status(400).json({ success: false, message: 'Invalid stage parameter' });
+  }
+  if (!process.env.SMTP_HOST) {
+    return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
+  }
+
+  const {
+    sendEmail,
+    renderIncompleteProfileStageEmailHtml,
+    INCOMPLETE_PROFILE_STAGE_TEMPLATES,
+    replaceNamePlaceholders
+  } = require('../services/email.service');
+
+  const cfg = INCOMPLETE_PROFILE_STAGE_TEMPLATES[stage] || INCOMPLETE_PROFILE_STAGE_TEMPLATES.incomplete_profile;
+  const resolvedSubject = replaceNamePlaceholders((subject && subject.trim()) ? subject.trim() : cfg.subject, 'Test User');
+  const html = renderIncompleteProfileStageEmailHtml(stage, 'Test User', htmlContent);
+
+  await sendEmail(email.trim(), resolvedSubject, html);
+  success(res, {}, `Test email sent successfully to ${email}`);
+});
+
 /**
  * Get core platform metrics snapshot for Admin Dashboard
  */
@@ -2073,22 +2149,33 @@ const deleteUserCtrl = asyncHandler(async (req, res) => {
  */
 const getScheduledMailersStatsCtrl = asyncHandler(async (req, res) => {
   const MailQueue = require('../models/MailQueue.model');
+  const EmailOpen = require('../models/EmailOpen.model');
 
-  const stats = await MailQueue.aggregate([
-    {
-      $group: {
-        _id: { type: '$type', status: '$status' },
-        count: { $sum: 1 }
+  const [stats, openStats] = await Promise.all([
+    MailQueue.aggregate([
+      {
+        $group: {
+          _id: { type: '$type', status: '$status' },
+          count: { $sum: 1 }
+        }
       }
-    }
+    ]),
+    EmailOpen.aggregate([
+      {
+        $group: {
+          _id: '$type',
+          count: { $sum: 1 }
+        }
+      }
+    ])
   ]);
 
   // Construct a cleaner stats object
   const formattedStats = {
-    INCOMPLETE_PROFILE: { pending: 0, sent: 0, failed: 0 },
-    CITY_INDUSTRY_SNAPSHOT: { pending: 0, sent: 0, failed: 0 },
-    OFFER_OF_THE_DAY: { pending: 0, sent: 0, failed: 0 },
-    ASK_SHARE: { pending: 0, sent: 0, failed: 0 }
+    INCOMPLETE_PROFILE: { pending: 0, sent: 0, failed: 0, uniqueOpens: 0 },
+    CITY_INDUSTRY_SNAPSHOT: { pending: 0, sent: 0, failed: 0, uniqueOpens: 0 },
+    OFFER_OF_THE_DAY: { pending: 0, sent: 0, failed: 0, uniqueOpens: 0 },
+    ASK_SHARE: { pending: 0, sent: 0, failed: 0, uniqueOpens: 0 }
   };
 
   stats.forEach(item => {
@@ -2096,6 +2183,12 @@ const getScheduledMailersStatsCtrl = asyncHandler(async (req, res) => {
     const status = item._id.status;
     if (formattedStats[type] && status) {
       formattedStats[type][status] = item.count;
+    }
+  });
+
+  openStats.forEach(item => {
+    if (formattedStats[item._id]) {
+      formattedStats[item._id].uniqueOpens = item.count;
     }
   });
 
@@ -2281,19 +2374,25 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     }
   }
 
-  if (!process.env.SMTP_HOST) {
-    return res.status(400).json({
-      success: false,
-      message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.'
-    });
-  }
-
   const {
+    sendEmail,
+    isScheduledMailerType,
+    getSmtpConfig,
+    buildEmailOpenPixelUrl,
     renderIncompleteProfileEmailHtml,
     renderCityIndustrySnapshotEmailHtml,
     renderOfferOfTheDayEmailHtml,
     renderAskShareEmailHtml,
   } = require('../services/email.service');
+
+  const useScheduledSmtp = isScheduledMailerType(type);
+  const smtpConfig = getSmtpConfig(useScheduledSmtp);
+  if (!smtpConfig.host) {
+    return res.status(400).json({
+      success: false,
+      message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.'
+    });
+  }
 
   let subject = '';
   let html = '';
@@ -2309,10 +2408,13 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
   const configuredBody = mailerSetting && mailerSetting.value && mailerSetting.value[type]?.body;
 
   const recipientName = recipientUserDetail?.fullName || 'Member';
+  const trackingPixelUrl = recipientUserDetail?._id
+    ? buildEmailOpenPixelUrl({ userId: recipientUserDetail._id, type })
+    : '';
 
   if (type === 'INCOMPLETE_PROFILE') {
     subject = configuredSubject;
-    html = renderIncompleteProfileEmailHtml(recipientName, configuredBody);
+    html = renderIncompleteProfileEmailHtml(recipientName, configuredBody, trackingPixelUrl);
   } else if (type === 'CITY_INDUSTRY_SNAPSHOT') {
     subject = configuredSubject;
     const chennaiCity = await City.findOne({ name: /chennai/i }).lean();
@@ -2348,7 +2450,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
         .select('fullName position company')
         .lean();
     }
-    html = renderCityIndustrySnapshotEmailHtml(recipientName, matches, configuredBody);
+    html = renderCityIndustrySnapshotEmailHtml(recipientName, matches, configuredBody, trackingPixelUrl);
   } else if (type === 'ASK_SHARE') {
     subject = configuredSubject;
     let testPosts = [];
@@ -2391,7 +2493,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
         })
         .lean();
     }
-    html = renderAskShareEmailHtml(recipientName, testPosts, configuredBody);
+    html = renderAskShareEmailHtml(recipientName, testPosts, configuredBody, trackingPixelUrl);
   } else if (type === 'OFFER_OF_THE_DAY') {
     let offer = await Card.findOne({ isActive: true, showInMailer: true }).lean();
     if (!offer) {
@@ -2413,29 +2515,15 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     const subjectTemplate = offer.customSubject || configuredSubject;
     const resolvedSubject = subjectTemplate.replace(/{offerName}/g, offer.name).replace(/{name}/g, offer.name);
     subject = resolvedSubject;
-    html = renderOfferOfTheDayEmailHtml(recipientName, offer, configuredBody);
+    html = renderOfferOfTheDayEmailHtml(recipientName, offer, configuredBody, trackingPixelUrl);
   } else {
     return res.status(400).json({ success: false, message: 'Invalid mailer type' });
   }
 
   try {
-    const FROM = `"Connect" <${process.env.SMTP_FROM || process.env.SMTP_USER}>`;
-    const nodemailer = require('nodemailer');
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port: parseInt(process.env.SMTP_PORT || '587', 10),
-      secure: process.env.SMTP_SECURE === 'true',
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-    });
-
-    await transporter.sendMail({
-      from: FROM,
-      to: email,
-      subject,
-      html
+    await sendEmail(email, subject, html, {
+      useScheduledSmtp,
+      throwOnError: true,
     });
 
     success(res, null, 'Test email sent successfully to ' + email);
@@ -2453,14 +2541,16 @@ const testCardEmailCtrl = asyncHandler(async (req, res) => {
   if (!email) {
     return res.status(400).json({ success: false, message: 'Recipient email is required' });
   }
-  if (!process.env.SMTP_HOST) {
+
+  const { sendEmail, getSmtpConfig, renderOfferOfTheDayEmailHtml } = require('../services/email.service');
+  const useScheduledSmtp = true;
+  const smtpConfig = getSmtpConfig(useScheduledSmtp);
+  if (!smtpConfig.host) {
     return res.status(400).json({
       success: false,
       message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.'
     });
   }
-
-  const { renderOfferOfTheDayEmailHtml } = require('../services/email.service');
 
   // Construct a preview offer object
   const offer = {
@@ -2484,23 +2574,9 @@ const testCardEmailCtrl = asyncHandler(async (req, res) => {
   const html = renderOfferOfTheDayEmailHtml('Test User', offer, configuredBody);
 
   try {
-    const FROM = `"Connect" <${process.env.SMTP_FROM || process.env.SMTP_USER}>`;
-    const nodemailer = require('nodemailer');
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port: parseInt(process.env.SMTP_PORT || '587', 10),
-      secure: process.env.SMTP_SECURE === 'true',
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-    });
-
-    await transporter.sendMail({
-      from: FROM,
-      to: email,
-      subject,
-      html
+    await sendEmail(email, subject, html, {
+      useScheduledSmtp,
+      throwOnError: true,
     });
 
     success(res, null, 'Test email sent successfully to ' + email);
@@ -2787,4 +2863,7 @@ module.exports = {
   unverifyBouncedEmailsCtrl,
   downloadStageIncompleteProfilesCSVCtrl,
   getStageIncompleteCountsCtrl,
+  getIncompleteProfileEmailCountCtrl,
+  sendIncompleteProfileEmailBroadcastCtrl,
+  sendTestIncompleteProfileEmailCtrl,
 };

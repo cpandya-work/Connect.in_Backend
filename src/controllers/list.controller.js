@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const CityModel = require("../models/City.model");
 const CompanyModel = require("../models/Company.model");
 const HabitModel = require("../models/Habit.model");
@@ -12,6 +13,9 @@ const SettingModel = require("../models/Setting.model");
 const CardClickModel = require("../models/CardClick.model");
 const BusinessCategoryModel = require("../models/BusinessCategory.model");
 const OfferCategoryModel = require("../models/OfferCategory.model");
+const MailQueue = require("../models/MailQueue.model");
+const EmailOpen = require("../models/EmailOpen.model");
+const { verifyEmailTrackSignature } = require("../services/email.service");
 const asyncHandler = require("../utils/asyncHandler");
 const { success } = require("../utils/response");
 
@@ -296,9 +300,12 @@ const getFeaturedOfferCtrl = asyncHandler(async (req, res) => {
 
 const clickCardCtrl = asyncHandler(async (req, res) => {
   const { id } = req.params;
+  const source = req.body?.source === 'ad' ? 'ad' : 'offer';
+  const incUpdate = source === 'ad' ? { $inc: { adClicks: 1 } } : { $inc: { clicks: 1 } };
+
   const card = await CardModel.findByIdAndUpdate(
     id,
-    { $inc: { clicks: 1 } },
+    incUpdate,
     { new: true }
   );
   if (!card) {
@@ -309,11 +316,12 @@ const clickCardCtrl = asyncHandler(async (req, res) => {
   if (req.user) {
     await CardClickModel.create({
       cardId: card._id,
-      userId: req.user._id
+      userId: req.user._id,
+      source
     });
   }
 
-  return success(res, { clicks: card.clicks }, 'Card click counted successfully');
+  return success(res, { clicks: card.clicks, adClicks: card.adClicks || 0 }, 'Card click counted successfully');
 });
 
 
@@ -342,6 +350,127 @@ const listOfferCategoriesCtrl = asyncHandler(async (req, res) => {
   success(res, { categories }, 'offer categories list fetched');
 });
 
+const TRACKING_PIXEL_GIF = Buffer.from(
+  'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+  'base64'
+);
+
+const ALLOWED_EMAIL_TRACK_TYPES = new Set([
+  'INCOMPLETE_PROFILE',
+  'CITY_INDUSTRY_SNAPSHOT',
+  'OFFER_OF_THE_DAY',
+  'ASK_SHARE',
+]);
+
+// Known crawlers, security scanners, CLI clients, and link-preview bots.
+// Note: Intentionally excludes "GoogleImageProxy" so Gmail image proxy opens count as real user opens.
+const BOT_USER_AGENT_REGEX = /bot|crawler|spider|slurp|headless|phantom|puppeteer|playwright|selenium|curl|wget|python|java\/|okhttp|go-http-client|axios|node-fetch|undici|proofpoint|mimecast|barracuda|symantec|ironport|safelinks|defender|urlscan|virustotal|facebookexternalhit|facebot|twitterbot|linkedinbot|slackbot|whatsapp|telegrambot|discordbot|skypeuripreview|preview/i;
+
+const MIN_OPEN_DELAY_MS = 5000;
+
+/**
+ * Determine whether an email tracking pixel request likely came from an automated bot or scanner.
+ */
+function isLikelyBotOpen(req, mailRecord, ts) {
+  const userAgent = String(req.get('user-agent') || '').trim();
+  if (!userAgent) return true;
+  if (BOT_USER_AGENT_REGEX.test(userAgent)) return true;
+
+  const purposeHeaders = [
+    req.get('purpose'),
+    req.get('sec-purpose'),
+    req.get('x-purpose'),
+    req.get('x-moz'),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  if (purposeHeaders.includes('prefetch') || purposeHeaders.includes('preview')) {
+    return true;
+  }
+
+  // Filter immediate security gateway scans right after email dispatch
+  const sentTimestamp = mailRecord?.sentAt
+    ? new Date(mailRecord.sentAt).getTime()
+    : Number(ts);
+  if (Number.isFinite(sentTimestamp) && sentTimestamp > 0) {
+    if (Date.now() - sentTimestamp < MIN_OPEN_DELAY_MS) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Serve 1x1 transparent GIF pixel and record unique human email opens per user and mailer type.
+ */
+const trackEmailOpenCtrl = (req, res) => {
+  res.set({
+    'Content-Type': 'image/gif',
+    'Content-Length': TRACKING_PIXEL_GIF.length,
+    'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0',
+    Pragma: 'no-cache',
+    Expires: '0',
+  });
+  res.status(200).end(req.method === 'HEAD' ? undefined : TRACKING_PIXEL_GIF);
+
+  if (req.method !== 'GET') return;
+
+  const query = req.query || {};
+  const userId = query.userId || query.uid || '';
+  const type = query.type || '';
+  const mailId = query.mailId || query.mid || '';
+  const ts = query.ts || '';
+  const sig = query.sig || '';
+
+  if (
+    !userId ||
+    !ALLOWED_EMAIL_TRACK_TYPES.has(type) ||
+    !mongoose.Types.ObjectId.isValid(userId) ||
+    !verifyEmailTrackSignature({ userId, type, mailId, ts, sig })
+  ) {
+    return;
+  }
+
+  setImmediate(async () => {
+    try {
+      let mailRecord = null;
+      if (mailId && mongoose.Types.ObjectId.isValid(mailId)) {
+        mailRecord = await MailQueue.findById(mailId).select('sentAt').lean();
+      }
+
+      if (isLikelyBotOpen(req, mailRecord, ts)) {
+        return;
+      }
+
+      const clientIp = (req.headers['x-forwarded-for'] || req.ip || '')
+        .toString()
+        .split(',')[0]
+        .trim();
+
+      await EmailOpen.updateOne(
+        { userId, type },
+        {
+          $setOnInsert: {
+            userId,
+            type,
+            mailQueueId: mailId && mongoose.Types.ObjectId.isValid(mailId) ? mailId : null,
+            openedAt: new Date(),
+            userAgent: String(req.get('user-agent') || '').slice(0, 500),
+            ip: clientIp.slice(0, 100),
+          },
+        },
+        { upsert: true }
+      );
+    } catch (err) {
+      if (err?.code !== 11000) {
+        console.error('Error recording email open:', err.message);
+      }
+    }
+  });
+};
+
 module.exports = {
   listCityCtrl,
   listSkillCtrl,
@@ -358,4 +487,5 @@ module.exports = {
   clickCardCtrl,
   listBusinessCategoriesCtrl,
   listOfferCategoriesCtrl,
+  trackEmailOpenCtrl,
 };

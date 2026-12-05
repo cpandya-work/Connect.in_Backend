@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/User.model');
 const UserDetail = require('../models/UserDetail.model');
 const Card = require('../models/Card.model');
@@ -6,11 +7,33 @@ const MailQueue = require('../models/MailQueue.model');
 const Setting = require('../models/Setting.model');
 const {
   sendEmail,
+  isScheduledMailerType,
+  buildEmailOpenPixelUrl,
+  appendTrackingPixelToHtml,
   renderIncompleteProfileEmailHtml,
   renderCityIndustrySnapshotEmailHtml,
   renderOfferOfTheDayEmailHtml,
   renderAskShareEmailHtml,
 } = require('./email.service');
+
+/**
+ * Build a queued mail payload with a pre-generated ObjectId and footer open-tracking pixel URL.
+ */
+function buildQueuedMailItem({ userId, recipient, recipientName, subject, type, scheduledFor, renderHtml }) {
+  const _id = new mongoose.Types.ObjectId();
+  const trackingPixelUrl = userId ? buildEmailOpenPixelUrl({ userId, type, mailId: _id }) : '';
+  return {
+    _id,
+    userId: userId || null,
+    recipient,
+    recipientName,
+    subject,
+    html: renderHtml(trackingPixelUrl),
+    type,
+    scheduledFor,
+    status: 'pending'
+  };
+}
 
 
 const getFutureDate = (daysToAdd, hour = 9) => {
@@ -168,14 +191,14 @@ const scheduleIncompleteProfiles = async () => {
       const chunk = incompleteDetails.slice(startIdx, endIdx);
       const scheduledFor = getFutureDate(day, 9); // Schedule for 09:00 AM on subsequent days
 
-      const bulkOps = chunk.map(user => ({
+      const bulkOps = chunk.map(user => buildQueuedMailItem({
+        userId: user._id,
         recipient: user.email,
         recipientName: user.fullName || 'User',
         subject: customSubject,
-        html: renderIncompleteProfileEmailHtml(user.fullName || 'User', customBody),
         type: 'INCOMPLETE_PROFILE',
         scheduledFor,
-        status: 'pending'
+        renderHtml: (trackingUrl) => renderIncompleteProfileEmailHtml(user.fullName || 'User', customBody, trackingUrl)
       }));
 
       if (bulkOps.length > 0) {
@@ -248,15 +271,15 @@ const scheduleCityIndustrySnapshots = async () => {
 
         // Only generate email queue if matches exist to provide a meaningful network value
         if (matches && matches.length > 0) {
-          bulkOps.push({
+          bulkOps.push(buildQueuedMailItem({
+            userId: user._id,
             recipient: user.email,
             recipientName: user.fullName || 'User',
             subject: customSubject,
-            html: renderCityIndustrySnapshotEmailHtml(user.fullName || 'User', matches, customBody),
             type: 'CITY_INDUSTRY_SNAPSHOT',
             scheduledFor,
-            status: 'pending'
-          });
+            renderHtml: (trackingUrl) => renderCityIndustrySnapshotEmailHtml(user.fullName || 'User', matches, customBody, trackingUrl)
+          }));
         }
       }
 
@@ -338,14 +361,14 @@ const scheduleOfferOfTheDay = async () => {
       const customSubject = customSubjectTemplate.replace(/{offerName}/g, offer.name).replace(/{name}/g, offer.name);
       const customBody = setting.body;
 
-      const bulkOps = chunk.map(user => ({
+      const bulkOps = chunk.map(user => buildQueuedMailItem({
+        userId: user._id,
         recipient: user.email,
         recipientName: user.fullName || 'User',
         subject: customSubject,
-        html: renderOfferOfTheDayEmailHtml(user.fullName || 'User', offer, customBody),
         type: 'OFFER_OF_THE_DAY',
         scheduledFor,
-        status: 'pending'
+        renderHtml: (trackingUrl) => renderOfferOfTheDayEmailHtml(user.fullName || 'User', offer, customBody, trackingUrl)
       }));
 
       if (bulkOps.length > 0) {
@@ -455,15 +478,15 @@ const scheduleAskShareMailers = async () => {
       const posts = await getCityPosts(user.city);
       // Only queue email if matching community posts exist in their city
       if (posts && posts.length > 0) {
-        bulkOps.push({
+        bulkOps.push(buildQueuedMailItem({
+          userId: user._id,
           recipient: user.email,
           recipientName: user.fullName || 'User',
           subject: customSubject,
-          html: renderAskShareEmailHtml(user.fullName || 'User', posts, customBody),
           type: 'ASK_SHARE',
           scheduledFor: now,
-          status: 'pending'
-        });
+          renderHtml: (trackingUrl) => renderAskShareEmailHtml(user.fullName || 'User', posts, customBody, trackingUrl)
+        }));
       }
     }
 
@@ -531,7 +554,19 @@ const processMailQueue = async () => {
 
         try {
           mail.attempts += 1;
-          await sendEmail(mail.recipient, mail.subject, mail.html);
+          let htmlToSend = mail.html;
+          if (mail.userId && htmlToSend && !htmlToSend.includes('/api/list/email-open')) {
+            const trackingPixelUrl = buildEmailOpenPixelUrl({
+              userId: mail.userId,
+              type: mail.type,
+              mailId: mail._id
+            });
+            htmlToSend = appendTrackingPixelToHtml(htmlToSend, trackingPixelUrl);
+          }
+          await sendEmail(mail.recipient, mail.subject, htmlToSend, {
+            useScheduledSmtp: isScheduledMailerType(mail.type),
+            throwOnError: true,
+          });
 
           mail.status = 'sent';
           mail.sentAt = new Date();
@@ -575,7 +610,7 @@ const runDynamicScheduledMailers = async () => {
     const currentTimeStr = `${currentHours}:${currentMinutes}`;
     const todayDateStr = now.toISOString().split('T')[0];
 
-    const mailerTypes = ['INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
+    const mailerTypes = ['CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
 
     for (const type of mailerTypes) {
       const config = settings[type];

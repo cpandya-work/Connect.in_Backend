@@ -1602,11 +1602,13 @@ const getDashboardStats = async () => {
     totalSharedItems,
     shareViewsAgg,
     totalChatMessages,
+    chatConversationsAgg,
     incompleteDetails,
     totalBusinesses,
     verifiedBusinesses,
     pendingBusinesses,
     totalOfferClicks,
+    adClicksAgg,
     totalReshares,
     notificationMailsAgg
   ] = await Promise.all([
@@ -1622,6 +1624,32 @@ const getDashboardStats = async () => {
       { $group: { _id: null, totalViews: { $sum: { $ifNull: ['$views', 0] } } } }
     ]),
     UserChat.countDocuments({}),
+    UserChat.aggregate([
+      {
+        $match: {
+          $expr: { $ne: ['$senderId', '$receiverId'] }
+        }
+      },
+      {
+        $project: {
+          userA: { $cond: [{ $lt: ['$senderId', '$receiverId'] }, '$senderId', '$receiverId'] },
+          userB: { $cond: [{ $lt: ['$senderId', '$receiverId'] }, '$receiverId', '$senderId'] },
+          senderId: 1
+        }
+      },
+      {
+        $group: {
+          _id: { userA: '$userA', userB: '$userB' },
+          senders: { $addToSet: '$senderId' }
+        }
+      },
+      {
+        $match: {
+          $expr: { $gte: [{ $size: '$senders' }, 2] }
+        }
+      },
+      { $count: 'count' }
+    ]),
     UserDetail.find({
       $or: [
         { profileImage: { $exists: false } },
@@ -1640,7 +1668,10 @@ const getDashboardStats = async () => {
         { businessApprovalStatus: null }
       ]
     }),
-    CardClick.countDocuments({}),
+    CardClick.countDocuments({ source: { $ne: 'ad' } }),
+    Card.aggregate([
+      { $group: { _id: null, totalAdClicks: { $sum: { $ifNull: ['$adClicks', 0] } } } }
+    ]),
     Post.countDocuments({ sharedPostId: { $ne: null } }),
     MailQueue.aggregate([
       {
@@ -1662,6 +1693,8 @@ const getDashboardStats = async () => {
   const peopleMailsSent = mailCountMap.CITY_INDUSTRY_SNAPSHOT || 0;
   const totalNotificationMails = askShareMailsSent + offerMailsSent + peopleMailsSent;
 
+  const totalChatConversations = chatConversationsAgg[0]?.count || 0;
+  const totalAdClicks = adClicksAgg[0]?.totalAdClicks || 0;
   const totalShareViews = shareViewsAgg[0]?.totalViews || 0;
 
   const incompleteIds = incompleteDetails.map(d => d._id);
@@ -1712,6 +1745,7 @@ const getDashboardStats = async () => {
     totalSharedItems,
     totalShareViews,
     totalChatMessages,
+    totalChatConversations,
     totalCompleteProfiles,
     totalIncompleteProfiles: totalUsers - totalCompleteProfiles,
     completeProfilePercentage,
@@ -1724,6 +1758,7 @@ const getDashboardStats = async () => {
     verifiedBusinesses,
     pendingBusinesses,
     totalOfferClicks,
+    totalAdClicks,
     totalReshares,
     totalNotificationMails,
     askShareMailsSent,
@@ -2472,6 +2507,100 @@ const getCompletedProfileUsers = async (days) => {
   }));
 };
 
+const buildIncompleteEmailStageDetailFilter = (stage = 'incomplete_profile') => {
+  const baseEmailFilter = {
+    email: { $exists: true, $ne: null, $ne: '' },
+    isEmailVerified: true
+  };
+
+  if (stage === 'email_verified') {
+    // Verified email only — has not completed basic profile yet
+    return {
+      ...baseEmailFilter,
+      isProfileComplete: { $ne: true },
+      $and: [
+        { $or: [{ lastCompletedStep: { $exists: false } }, { lastCompletedStep: null }, { lastCompletedStep: { $lt: 1 } }] },
+        { $or: [{ fullName: { $exists: false } }, { fullName: null }, { fullName: '' }] },
+        { $or: [{ businessName: { $exists: false } }, { businessName: null }, { businessName: '' }] }
+      ]
+    };
+  }
+
+  if (stage === 'basic_profile') {
+    // Verified email + completed basic profile, full profile still incomplete
+    return {
+      ...baseEmailFilter,
+      $or: [
+        { lastCompletedStep: { $gte: 1 } },
+        { fullName: { $exists: true, $nin: [null, ''] } },
+        { businessName: { $exists: true, $nin: [null, ''] } }
+      ],
+      $and: [
+        {
+          $or: [
+            { profileImage: { $exists: false } },
+            { profileImage: '' },
+            { profileImage: null },
+            { isProfileComplete: false }
+          ]
+        }
+      ]
+    };
+  }
+
+  // 'incomplete_profile' — all incomplete profiles with verified email
+  return {
+    ...baseEmailFilter,
+    $or: [
+      { profileImage: { $exists: false } },
+      { profileImage: '' },
+      { profileImage: null },
+      { isProfileComplete: false }
+    ]
+  };
+};
+
+const getIncompleteProfileEmailUsers = async (stage = 'incomplete_profile', days = 'all') => {
+  const query = {};
+  const activeFilter = buildActiveUserTimeFilter(days);
+  if (activeFilter) {
+    Object.assign(query, activeFilter);
+  }
+
+  const matchingDetails = await UserDetail.find(buildIncompleteEmailStageDetailFilter(stage))
+    .select('_id email fullName businessName')
+    .lean();
+
+  const detailIds = matchingDetails.map(d => d._id);
+  if (detailIds.length === 0) return [];
+
+  query.userDetailId = { $in: detailIds };
+
+  const users = await User.find(query)
+    .populate('userDetailId', 'fullName businessName email')
+    .select('userDetailId')
+    .lean();
+
+  const seenEmails = new Set();
+  const recipients = [];
+  for (const user of users) {
+    const email = String(user.userDetailId?.email || '').trim().toLowerCase();
+    if (email && !seenEmails.has(email)) {
+      seenEmails.add(email);
+      recipients.push({
+        email,
+        fullName: user.userDetailId?.fullName || user.userDetailId?.businessName || 'User'
+      });
+    }
+  }
+  return recipients;
+};
+
+const getIncompleteProfileEmailCount = async (stage = 'incomplete_profile', days = 'all') => {
+  const recipients = await getIncompleteProfileEmailUsers(stage, days);
+  return recipients.length;
+};
+
 module.exports = {
   getPositionsList,
   createPosition,
@@ -2544,6 +2673,8 @@ module.exports = {
   unverifyBouncedEmails,
   getStageIncompleteUserMobiles,
   getStageIncompleteCounts,
+  getIncompleteProfileEmailCount,
+  getIncompleteProfileEmailUsers,
 };
 
 /**

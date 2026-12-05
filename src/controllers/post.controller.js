@@ -5,7 +5,7 @@ const User = require('../models/User.model');
 const ConnectionGroup = require('../models/ConnectionGroup.model');
 const { sendPostNotification } = require('../services/notification.service');
 const { sendQuestionAnsweredEmail, sendAnswerRepliedEmail } = require('../services/email.service');
-const { generateAiQuestion, generateAiAnswer, recommendPeopleAndBusinesses } = require('../services/ai.service');
+const { generateAiQuestion, generateAiAnswer, autoTagPostInterests, recommendPeopleAndBusinesses } = require('../services/ai.service');
 const { success } = require('../utils/response');
 const axios = require('axios');
 
@@ -135,7 +135,9 @@ const createPost = asyncHandler(async (req, res) => {
         connections: connectionGroupId ? false : (typeof parsed.connections === 'boolean' ? parsed.connections : true),
         city: typeof parsed.city === 'boolean' ? parsed.city : false,
         industries: Array.isArray(parsed.industries) ? parsed.industries : [],
-        interests: Array.isArray(parsed.interests) ? parsed.interests : [],
+        interests: Array.isArray(parsed.interests)
+          ? parsed.interests.map(i => String(i || '').trim()).filter(Boolean)
+          : [],
         ageGroups: Array.isArray(parsed.ageGroups) ? parsed.ageGroups : []
       };
     } catch (e) {
@@ -175,18 +177,33 @@ const createPost = asyncHandler(async (req, res) => {
     }
   }
 
-  // Generate AI Answer and Profile Recommendations
+  // Generate AI Answer, auto-tagged interests (when user didn't pick any), and Profile Recommendations
   let aiAnswer = null;
   let aiRecommendations = { people: [], businesses: [] };
 
   const shouldGenerateAiAnswer = targetSegments.getAiResponses !== false;
+  const needsAutoInterests = !Array.isArray(targetSegments.interests) || targetSegments.interests.length === 0;
+  const combinedPrompt = [aiQuestion, content].map(s => (s || '').trim()).filter(Boolean).join('\n');
 
-  if (content && content.trim()) {
+  if (combinedPrompt) {
     try {
-      if (shouldGenerateAiAnswer) {
-        aiAnswer = await generateAiAnswer(aiQuestion || content.trim(), targetSegments);
+      const [generatedAnswer, autoInterests] = await Promise.all([
+        shouldGenerateAiAnswer
+          ? generateAiAnswer(aiQuestion || content.trim(), targetSegments)
+          : Promise.resolve(null),
+        needsAutoInterests
+          ? autoTagPostInterests(combinedPrompt, postType)
+          : Promise.resolve([]),
+      ]);
+      aiAnswer = generatedAnswer;
+      if (needsAutoInterests && autoInterests.length > 0) {
+        targetSegments.interests = autoInterests;
       }
-      aiRecommendations = await recommendPeopleAndBusinesses(aiQuestion ? `${aiQuestion} ${content.trim()}` : content.trim(), targetSegments, userId);
+      aiRecommendations = await recommendPeopleAndBusinesses(
+        [aiQuestion, content].map(s => (s || '').trim()).filter(Boolean).join(' '),
+        targetSegments,
+        userId
+      );
     } catch (aiErr) {
       console.error('Error generating AI data during post creation:', aiErr);
     }
@@ -1041,11 +1058,25 @@ const updatePost = asyncHandler(async (req, res) => {
     });
   }
 
-  if (post.targetSegments?.getAiResponses !== false) {
+  const promptText = post.question || post.content;
+  if (promptText && promptText.trim()) {
     try {
-      const promptText = post.question || post.content;
-      if (promptText && promptText.trim()) {
-        post.aiAnswer = await generateAiAnswer(promptText.trim(), post.targetSegments);
+      const needsAutoInterests = !Array.isArray(post.targetSegments?.interests) || post.targetSegments.interests.length === 0;
+      const [updatedAnswer, autoInterests] = await Promise.all([
+        post.targetSegments?.getAiResponses !== false
+          ? generateAiAnswer(promptText.trim(), post.targetSegments)
+          : Promise.resolve(undefined),
+        needsAutoInterests
+          ? autoTagPostInterests(promptText.trim(), post.postType || 'ask')
+          : Promise.resolve([]),
+      ]);
+      if (updatedAnswer !== undefined) {
+        post.aiAnswer = updatedAnswer;
+      }
+      if (needsAutoInterests && autoInterests.length > 0) {
+        if (!post.targetSegments) post.targetSegments = {};
+        post.targetSegments.interests = autoInterests;
+        post.markModified('targetSegments');
       }
     } catch (aiErr) {
       console.error('Error updating AI data during question update:', aiErr);
