@@ -111,6 +111,15 @@ const {
   approveBusinessCtrl,
   rejectBusinessCtrl,
   updateBusinessNameCtrl,
+  getSharePromptsCtrl,
+  getSharePromptsAnalyticsCtrl,
+  createSharePromptCtrl,
+  updateSharePromptCtrl,
+  toggleSharePromptCtrl,
+  deleteSharePromptCtrl,
+  updateSharePromptSettingsCtrl,
+  triggerSingleSharePromptCtrl,
+  triggerDailySharePromptsCtrl,
 } = require('../controllers/admin.controller');
 const { isAdmin } = require('../middlewares/admin.middleware');
 const uploadCardLogo = require('../middlewares/cardUpload.middleware');
@@ -385,6 +394,17 @@ router.get('/scheduled-mailers/settings', getScheduledMailersSettingsCtrl);
 router.put('/scheduled-mailers/settings', updateScheduledMailersSettingsCtrl);
 router.post('/scheduled-mailers/trigger-sunday', triggerSundayCronCtrl);
 router.post('/scheduled-mailers/process-queue', triggerProcessQueueCtrl);
+
+// Share Prompts routes
+router.get('/share-prompts', getSharePromptsCtrl);
+router.get('/share-prompts/analytics', getSharePromptsAnalyticsCtrl);
+router.post('/share-prompts', createSharePromptCtrl);
+router.put('/share-prompts/settings', updateSharePromptSettingsCtrl);
+router.post('/share-prompts/run-daily', triggerDailySharePromptsCtrl);
+router.put('/share-prompts/:id', updateSharePromptCtrl);
+router.patch('/share-prompts/:id/toggle', toggleSharePromptCtrl);
+router.delete('/share-prompts/:id', deleteSharePromptCtrl);
+router.post('/share-prompts/:id/share-now', triggerSingleSharePromptCtrl);
 
 // Business Category Management routes
 router.get('/business-categories', getBusinessCategoriesListCtrl);

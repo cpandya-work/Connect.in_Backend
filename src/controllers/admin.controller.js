@@ -2754,6 +2754,216 @@ const unverifyBouncedEmailsCtrl = asyncHandler(async (req, res) => {
   success(res, result, msg);
 });
 
+const SharePrompt = require('../models/SharePrompt.model');
+const {
+  VALID_CONTENT_MODES,
+  normalizeAgeGroups,
+  generateNextPromptCode,
+  getSharePromptsOverview,
+  getSharePromptsAnalytics,
+  updateSharePromptSettings,
+  shareSinglePromptById,
+  runDailySharePrompts,
+} = require('../services/sharePrompt.service');
+
+// GET /api/admin/share-prompts
+const getSharePromptsCtrl = asyncHandler(async (req, res) => {
+  const {
+    targetType = '',
+    category = '',
+    ageGroup = '',
+    contentMode = '',
+    status = '',
+    search = '',
+    page = 1,
+    limit = 10,
+  } = req.query;
+  const overview = await getSharePromptsOverview({
+    targetType,
+    category,
+    ageGroup,
+    contentMode,
+    status,
+    search,
+    page,
+    limit,
+  });
+  success(res, overview, 'Share prompts retrieved successfully');
+});
+
+// GET /api/admin/share-prompts/analytics
+const getSharePromptsAnalyticsCtrl = asyncHandler(async (req, res) => {
+  const analytics = await getSharePromptsAnalytics(req.query || {});
+  success(res, analytics, 'Share prompt query analytics retrieved successfully');
+});
+
+// POST /api/admin/share-prompts
+const createSharePromptCtrl = asyncHandler(async (req, res) => {
+  const {
+    question = '',
+    content = '',
+    targetType,
+    targetValue = '',
+    ageGroups = ['All'],
+    contentMode = 'Latest Updates',
+    scheduleType = 'daily',
+    scheduleDays = [],
+    scheduleDayOfMonth = 1,
+    scheduleTime = '09:00',
+    isActive = true,
+  } = req.body;
+
+  if (!['interest', 'industry'].includes(targetType)) {
+    return res.status(400).json({ success: false, message: 'targetType must be either "interest" or "industry"' });
+  }
+  if (!targetValue || !String(targetValue).trim()) {
+    return res.status(400).json({ success: false, message: 'Target interest or industry is required' });
+  }
+
+  const promptCode = await generateNextPromptCode();
+  const resolvedMode = VALID_CONTENT_MODES.includes(contentMode) ? contentMode : 'Latest Updates';
+  const resolvedScheduleType = ['daily', 'weekly', 'custom_days', 'monthly'].includes(scheduleType) ? scheduleType : 'daily';
+  const resolvedTime = typeof scheduleTime === 'string' && /^\d{2}:\d{2}$/.test(scheduleTime.trim())
+    ? scheduleTime.trim()
+    : '09:00';
+  const resolvedDays = Array.isArray(scheduleDays)
+    ? scheduleDays.map(Number).filter(d => Number.isInteger(d) && d >= 0 && d <= 6)
+    : [];
+  const parsedDom = parseInt(scheduleDayOfMonth, 10);
+  const resolvedDom = Number.isInteger(parsedDom) && parsedDom >= 1 && parsedDom <= 31 ? parsedDom : 1;
+
+  const prompt = await SharePrompt.create({
+    promptCode,
+    question: String(question || '').trim(),
+    content: String(content || '').trim(),
+    targetType,
+    targetValue: String(targetValue).trim(),
+    ageGroups: normalizeAgeGroups(ageGroups),
+    contentMode: resolvedMode,
+    scheduleType: resolvedScheduleType,
+    scheduleDays: resolvedDays,
+    scheduleDayOfMonth: resolvedDom,
+    scheduleTime: resolvedTime,
+    isActive: Boolean(isActive),
+  });
+
+  success(res, { prompt }, 'Share prompt created successfully', 201);
+});
+
+// PUT /api/admin/share-prompts/:id
+const updateSharePromptCtrl = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const {
+    question,
+    content,
+    targetType,
+    targetValue,
+    ageGroups,
+    contentMode,
+    scheduleType,
+    scheduleDays,
+    scheduleDayOfMonth,
+    scheduleTime,
+    isActive,
+  } = req.body;
+
+  const prompt = await SharePrompt.findById(id);
+  if (!prompt) {
+    return res.status(404).json({ success: false, message: 'Share prompt not found' });
+  }
+
+  if (targetType !== undefined) {
+    if (!['interest', 'industry'].includes(targetType)) {
+      return res.status(400).json({ success: false, message: 'targetType must be either "interest" or "industry"' });
+    }
+    prompt.targetType = targetType;
+  }
+  if (targetValue !== undefined) {
+    if (!String(targetValue).trim()) {
+      return res.status(400).json({ success: false, message: 'Target interest or industry cannot be empty' });
+    }
+    prompt.targetValue = String(targetValue).trim();
+  }
+  if (content !== undefined) {
+    prompt.content = String(content || '').trim();
+  }
+  if (question !== undefined) {
+    prompt.question = String(question || '').trim();
+  }
+  if (ageGroups !== undefined) {
+    prompt.ageGroups = normalizeAgeGroups(ageGroups);
+  }
+  if (contentMode !== undefined && VALID_CONTENT_MODES.includes(contentMode)) {
+    prompt.contentMode = contentMode;
+  }
+  if (scheduleType !== undefined && ['daily', 'weekly', 'custom_days', 'monthly'].includes(scheduleType)) {
+    prompt.scheduleType = scheduleType;
+  }
+  if (Array.isArray(scheduleDays)) {
+    prompt.scheduleDays = scheduleDays.map(Number).filter(d => Number.isInteger(d) && d >= 0 && d <= 6);
+  }
+  if (scheduleDayOfMonth !== undefined) {
+    const parsedDom = parseInt(scheduleDayOfMonth, 10);
+    if (Number.isInteger(parsedDom) && parsedDom >= 1 && parsedDom <= 31) {
+      prompt.scheduleDayOfMonth = parsedDom;
+    }
+  }
+  if (typeof scheduleTime === 'string' && /^\d{2}:\d{2}$/.test(scheduleTime.trim())) {
+    prompt.scheduleTime = scheduleTime.trim();
+  }
+  if (typeof isActive === 'boolean') {
+    prompt.isActive = isActive;
+  }
+
+  await prompt.save();
+  success(res, { prompt }, 'Share prompt updated successfully');
+});
+
+// PATCH /api/admin/share-prompts/:id/toggle
+const toggleSharePromptCtrl = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const prompt = await SharePrompt.findById(id);
+  if (!prompt) {
+    return res.status(404).json({ success: false, message: 'Share prompt not found' });
+  }
+  prompt.isActive = !prompt.isActive;
+  await prompt.save();
+  success(res, { prompt }, `Share prompt ${prompt.isActive ? 'enabled' : 'disabled'} successfully`);
+});
+
+// DELETE /api/admin/share-prompts/:id
+const deleteSharePromptCtrl = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const deleted = await SharePrompt.findByIdAndDelete(id);
+  if (!deleted) {
+    return res.status(404).json({ success: false, message: 'Share prompt not found' });
+  }
+  success(res, null, 'Share prompt deleted successfully');
+});
+
+// PUT /api/admin/share-prompts/settings
+const updateSharePromptSettingsCtrl = asyncHandler(async (req, res) => {
+  const settings = await updateSharePromptSettings(req.body?.settings || req.body || {});
+  const overview = await getSharePromptsOverview();
+  success(res, { settings, senderInfo: overview.senderInfo }, 'Share prompt settings updated successfully');
+});
+
+// POST /api/admin/share-prompts/:id/share-now
+const triggerSingleSharePromptCtrl = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const result = await shareSinglePromptById(id);
+  success(res, result, result.summary || `Processed prompt from ${result.senderMobile}`);
+});
+
+// POST /api/admin/share-prompts/run-daily
+const triggerDailySharePromptsCtrl = asyncHandler(async (req, res) => {
+  const result = await runDailySharePrompts({ force: true });
+  const msg = result.shared > 0
+    ? `Published ${result.shared} share prompt post(s) for today`
+    : (result.message || 'No eligible Category × City combos (> 100 users) found');
+  success(res, result, msg);
+});
+
 module.exports = {
   getBusinessCategoriesListCtrl,
   createBusinessCategoryCtrl,
@@ -2866,4 +3076,13 @@ module.exports = {
   getIncompleteProfileEmailCountCtrl,
   sendIncompleteProfileEmailBroadcastCtrl,
   sendTestIncompleteProfileEmailCtrl,
+  getSharePromptsCtrl,
+  getSharePromptsAnalyticsCtrl,
+  createSharePromptCtrl,
+  updateSharePromptCtrl,
+  toggleSharePromptCtrl,
+  deleteSharePromptCtrl,
+  updateSharePromptSettingsCtrl,
+  triggerSingleSharePromptCtrl,
+  triggerDailySharePromptsCtrl,
 };

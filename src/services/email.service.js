@@ -83,7 +83,7 @@ const buildEmailOpenPixelUrl = ({ userId, type, mailId = '', ts = Date.now() }) 
 
 const renderTrackingPixelHtml = (trackingPixelUrl) => {
   if (!trackingPixelUrl) return '';
-  return `<img src="${trackingPixelUrl}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;margin:0;padding:0;opacity:0;" />`;
+  return `<img src="${trackingPixelUrl}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;margin:0;padding:0;" />`;
 };
 
 const appendTrackingPixelToHtml = (html, trackingPixelUrl) => {

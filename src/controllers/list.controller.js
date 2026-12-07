@@ -366,15 +366,15 @@ const ALLOWED_EMAIL_TRACK_TYPES = new Set([
 // Note: Intentionally excludes "GoogleImageProxy" so Gmail image proxy opens count as real user opens.
 const BOT_USER_AGENT_REGEX = /bot|crawler|spider|slurp|headless|phantom|puppeteer|playwright|selenium|curl|wget|python|java\/|okhttp|go-http-client|axios|node-fetch|undici|proofpoint|mimecast|barracuda|symantec|ironport|safelinks|defender|urlscan|virustotal|facebookexternalhit|facebot|twitterbot|linkedinbot|slackbot|whatsapp|telegrambot|discordbot|skypeuripreview|preview/i;
 
-const MIN_OPEN_DELAY_MS = 5000;
+const MIN_OPEN_DELAY_MS = 2000;
 
 /**
  * Determine whether an email tracking pixel request likely came from an automated bot or scanner.
  */
-function isLikelyBotOpen(req, mailRecord, ts) {
+function getBotOpenReason(req, mailRecord, ts) {
   const userAgent = String(req.get('user-agent') || '').trim();
-  if (!userAgent) return true;
-  if (BOT_USER_AGENT_REGEX.test(userAgent)) return true;
+  if (!userAgent) return 'missing-ua';
+  if (BOT_USER_AGENT_REGEX.test(userAgent)) return 'bot-ua';
 
   const purposeHeaders = [
     req.get('purpose'),
@@ -386,20 +386,27 @@ function isLikelyBotOpen(req, mailRecord, ts) {
     .join(' ')
     .toLowerCase();
   if (purposeHeaders.includes('prefetch') || purposeHeaders.includes('preview')) {
-    return true;
+    return 'prefetch-header';
   }
 
-  // Filter immediate security gateway scans right after email dispatch
+  // Gmail proxies images via GoogleImageProxy only when rendered in the client,
+  // and test emails (no mailRecord) may be opened immediately after sending.
+  const isGmailProxy = /googleimageproxy/i.test(userAgent);
   const sentTimestamp = mailRecord?.sentAt
     ? new Date(mailRecord.sentAt).getTime()
-    : Number(ts);
-  if (Number.isFinite(sentTimestamp) && sentTimestamp > 0) {
+    : 0;
+  if (!isGmailProxy && sentTimestamp > 0) {
     if (Date.now() - sentTimestamp < MIN_OPEN_DELAY_MS) {
-      return true;
+      return 'rapid-scan';
+    }
+  } else if (!isGmailProxy && !mailRecord && Number.isFinite(Number(ts)) && Number(ts) > 0) {
+    // Allow immediate human/test opens except ultra-fast <500ms automated hits
+    if (Date.now() - Number(ts) < 500) {
+      return 'rapid-scan';
     }
   }
 
-  return false;
+  return null;
 }
 
 /**
@@ -440,7 +447,9 @@ const trackEmailOpenCtrl = (req, res) => {
         mailRecord = await MailQueue.findById(mailId).select('sentAt').lean();
       }
 
-      if (isLikelyBotOpen(req, mailRecord, ts)) {
+      const botReason = getBotOpenReason(req, mailRecord, ts);
+      if (botReason) {
+        console.log(`[EmailOpen] Ignored (${botReason}) type=${type} userId=${userId} ua=${String(req.get('user-agent') || '').slice(0, 80)}`);
         return;
       }
 
@@ -463,6 +472,7 @@ const trackEmailOpenCtrl = (req, res) => {
         },
         { upsert: true }
       );
+      console.log(`[EmailOpen] Tracked type=${type} userId=${userId}`);
     } catch (err) {
       if (err?.code !== 11000) {
         console.error('Error recording email open:', err.message);
