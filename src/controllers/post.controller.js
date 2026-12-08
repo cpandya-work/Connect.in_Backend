@@ -1,5 +1,8 @@
+const axios = require('axios');
+const mongoose = require('mongoose');
 const asyncHandler = require('../utils/asyncHandler');
 const Post = require('../models/Post.model');
+const City = require('../models/City.model');
 const UserConnections = require('../models/UserConnections.model');
 const User = require('../models/User.model');
 const ConnectionGroup = require('../models/ConnectionGroup.model');
@@ -7,7 +10,6 @@ const { sendPostNotification } = require('../services/notification.service');
 const { sendQuestionAnsweredEmail, sendAnswerRepliedEmail } = require('../services/email.service');
 const { generateAiQuestion, generateAiAnswer, autoTagPostInterests, recommendPeopleAndBusinesses } = require('../services/ai.service');
 const { success } = require('../utils/response');
-const axios = require('axios');
 
 const createPost = asyncHandler(async (req, res) => {
   const { content, connectionGroupId } = req.body;
@@ -295,6 +297,48 @@ function getAgeGroup(dateOfBirth) {
   return null;
 }
 
+const PROMPT_POST_CONDITIONS = [
+  { sharePromptId: { $ne: null } },
+  {
+    postType: 'share',
+    'targetSegments.audienceType': 'specific',
+    'targetSegments.city': true,
+    authorCity: { $ne: null },
+  },
+];
+
+const CITY_ONLY_POST_CONDITIONS = [
+  {
+    'targetSegments.audienceType': 'city',
+    'targetSegments.city': true,
+    authorCity: { $ne: null },
+  },
+];
+
+/**
+ * Resolve all City ObjectIds whose name matches the user's city case-insensitively
+ * so duplicate-case city records (e.g. "Chennai" vs "chennai") match reliably.
+ */
+async function resolveEquivalentCityIds(rawCity) {
+  if (!rawCity) return [];
+  const rawId = rawCity._id || rawCity;
+  if (!mongoose.Types.ObjectId.isValid(rawId)) return [];
+
+  const cityDoc = await City.findById(rawId).select('name').lean();
+  const idMap = new Map([[String(rawId), new mongoose.Types.ObjectId(rawId)]]);
+
+  if (cityDoc?.name) {
+    const escaped = String(cityDoc.name).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const matches = await City.find({ name: new RegExp(`^${escaped}$`, 'i') })
+      .select('_id')
+      .lean();
+    for (const c of matches) {
+      if (c?._id) idMap.set(String(c._id), new mongoose.Types.ObjectId(c._id));
+    }
+  }
+  return Array.from(idMap.values());
+}
+
 const getPosts = asyncHandler(async (req, res) => {
   const userId = req.user ? req.user._id : null;
   const { sortBy, filter, page: queryPage, limit: queryLimit } = req.query;
@@ -306,10 +350,11 @@ const getPosts = asyncHandler(async (req, res) => {
   let queryFilter;
 
   if (!userId) {
-    // Unauthenticated public visitors see all public approved questions
+    // Unauthenticated public visitors see public non-city-locked approved posts
     queryFilter = {
       $and: [
         { connectionGroupId: null },
+        { $nor: [...PROMPT_POST_CONDITIONS, ...CITY_ONLY_POST_CONDITIONS] },
         {
           $or: [
             { isApproved: true },
@@ -431,9 +476,41 @@ const getPosts = asyncHandler(async (req, res) => {
       });
     }
 
+    const userCityObjectIds = await resolveEquivalentCityIds(userDetail?.city);
+    const ageSegmentAllowed = [
+      { 'targetSegments.ageGroups': { $exists: false } },
+      { 'targetSegments.ageGroups': { $size: 0 } },
+      { 'targetSegments.ageGroups': 'All' },
+      ...(userAgeGroup ? [{ 'targetSegments.ageGroups': userAgeGroup }] : []),
+    ];
+
+    // City-specific prompt posts must only be visible to users in that post's city (and matching age group)
+    const promptVisibilityGate = userCityObjectIds.length > 0
+      ? {
+          $or: [
+            { $nor: PROMPT_POST_CONDITIONS },
+            {
+              authorCity: { $in: userCityObjectIds },
+              $or: ageSegmentAllowed,
+            },
+          ],
+        }
+      : { $nor: PROMPT_POST_CONDITIONS };
+
+    // Normal "People in My City" posts (audienceType: 'city') must also stay scoped to the post's city
+    const cityOnlyVisibilityGate = {
+      $or: [
+        { $nor: CITY_ONLY_POST_CONDITIONS },
+        { userId: userId },
+        ...(userCityObjectIds.length > 0 ? [{ authorCity: { $in: userCityObjectIds } }] : []),
+      ],
+    };
+
     queryFilter = {
       $and: [
         { $or: orQueries },
+        promptVisibilityGate,
+        cityOnlyVisibilityGate,
         {
           $or: [
             { isApproved: true },
@@ -975,7 +1052,8 @@ const getMostSharedReels = asyncHandler(async (req, res) => {
   if (reels.length < 5) {
     const fallbackPosts = await Post.find({
       isApproved: true,
-      _id: { $nin: reels.map(r => r._id) }
+      _id: { $nin: reels.map(r => r._id) },
+      $nor: [...PROMPT_POST_CONDITIONS, ...CITY_ONLY_POST_CONDITIONS],
     })
       .populate({
         path: 'userId',

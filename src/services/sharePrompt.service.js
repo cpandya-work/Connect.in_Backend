@@ -595,6 +595,23 @@ function extractResponsesOutputText(data) {
 }
 
 /**
+ * Remove leading/wrapping markdown formatting (*, **, #) and Headline/Title labels
+ * so stored post titles remain clean bold headings without literal asterisks.
+ */
+function stripMarkdownTitleMarkers(text) {
+  let cleaned = String(text || '').trim();
+  if (!cleaned) return '';
+  cleaned = cleaned
+    .replace(/^#+\s*/, '')
+    .replace(/^(?:\*{1,2})?\s*(?:headline|title)\s*:\s*(?:\*{1,2})?\s*/i, '')
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/(^|\s)\*([^*\n]+?)\*(?=\s|$|[.,:;!?])/g, '$1$2')
+    .replace(/^\*+|\*+$/g, '')
+    .trim();
+  return cleaned;
+}
+
+/**
  * Split generated Master Prompt article/job roundup into headline (first line) and body.
  */
 function splitHeadlineAndBody(rawText, fallbackHeadline) {
@@ -605,24 +622,25 @@ function splitHeadlineAndBody(rawText, fallbackHeadline) {
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
     if (!trimmed) continue;
-    headline = trimmed
-      .replace(/^#+\s*/, '')
-      .replace(/^\*{1,2}(.+?)\*{1,2}$/, '$1')
-      .replace(/^headline:\s*/i, '')
-      .trim();
+    // Skip standalone "Title:" / "Headline:" label lines if the model outputs them on their own line
+    if (/^(?:#+\s*)?(?:\*{1,2})?(?:headline|title)\s*:?(?:\*{1,2})?$/i.test(trimmed)) {
+      continue;
+    }
+    headline = stripMarkdownTitleMarkers(trimmed);
     bodyStartIdx = i + 1;
     break;
   }
 
   const remainingBody = lines.slice(bodyStartIdx).join('\n').trim();
+  const cleanFallback = stripMarkdownTitleMarkers(fallbackHeadline);
   if (!remainingBody) {
     return {
-      question: fallbackHeadline,
+      question: cleanFallback,
       content: String(rawText || '').trim(),
     };
   }
   return {
-    question: headline || fallbackHeadline,
+    question: headline || cleanFallback,
     content: remainingBody,
   };
 }
@@ -639,7 +657,7 @@ async function generatePromptPostContent(prompt, cityInfo) {
   const normalizedAges = normalizeAgeGroups(prompt.ageGroups);
   const ageLabel = normalizedAges.includes('All') ? 'all age groups' : `ages ${normalizedAges.join(', ')}`;
   const customGuidance = (prompt.content || '').trim();
-  const customQuestion = (prompt.question || '').trim();
+  const customQuestion = stripMarkdownTitleMarkers(prompt.question || '');
 
   const apiKey = process.env.OPENAI_API_KEY;
   const enableWebSearch = isIndustry || mode === 'Latest Updates' || mode === 'Mixed';
@@ -770,6 +788,7 @@ async function publishSharePromptForCity(prompt, senderUser, cityInfo, todayStr 
       content: generated.content,
       targetSegments,
       authorCity: mongoose.Types.ObjectId.isValid(cityInfo.cityId) ? cityInfo.cityId : null,
+      sharePromptId: prompt._id,
       connectionGroupId: null,
       isApproved: true,
       aiAnswer: null,

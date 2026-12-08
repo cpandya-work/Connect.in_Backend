@@ -75,6 +75,11 @@ const postSchema = new mongoose.Schema({
     ref: 'City',
     default: null
   },
+  sharePromptId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'SharePrompt',
+    default: null
+  },
   connectionGroupId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'ConnectionGroup',
