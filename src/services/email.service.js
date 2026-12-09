@@ -44,10 +44,20 @@ const createTransporter = (useScheduledSmtp = false) => {
   });
 };
 
-const APP_URL = process.env.APP_URL || 'https://connect.in';
+const APP_URL = String(process.env.APP_URL || 'https://connect.in').replace(/\/+$/, '');
 const IMAGE_BASE_URL = process.env.BACKEND_URL || 'https://api.connect.in';
 const UNSUBSCRIBE_URL = process.env.UNSUBSCRIBE_URL || 'https://www.connect.in';
 const EMAIL_TRACK_SECRET = process.env.JWT_SECRET || 'connect-email-tracking-secret';
+
+const buildAskSharePostUrl = (postId = null) => (
+  postId ? `${APP_URL}/ask-share/${String(postId)}` : `${APP_URL}/ask-share`
+);
+
+const stripEmailMarkdown = (text = '') => String(text || '')
+  .replace(/^#{1,6}\s+/gm, '')
+  .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+  .replace(/\*([^*\n]+?)\*/g, '$1')
+  .trim();
 
 const signEmailTrackPayload = ({ userId, type, mailId = '', ts = '' }) => {
   const payload = `${String(userId || '')}:${String(type || '')}:${String(mailId || '')}:${String(ts || '')}`;
@@ -354,7 +364,7 @@ const sendIncomingLikeEmail = async (likedUserEmail, likedUserName, likerName) =
 
 // ─── 5. New Post Shared ──────────────────────────────────────────────────────
 
-const sendNewPostEmail = async (receiverEmail, receiverName, posterName) => {
+const sendNewPostEmail = async (receiverEmail, receiverName, posterName, postId = null) => {
   const subject = `${posterName} shared a new post on Connect`;
   const html = baseTemplate(`
     <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">New Post Shared! 📮</h2>
@@ -374,16 +384,17 @@ const sendNewPostEmail = async (receiverEmail, receiverName, posterName) => {
       </tr>
     </table>
 
-    ${ctaButton(`${APP_URL}/share`, 'View Post →')}
+    ${ctaButton(buildAskSharePostUrl(postId), 'View Post →')}
   `);
   await sendEmail(receiverEmail, subject, html);
 };
 
 // ─── 5b. Question Answered Email ─────────────────────────────────────────────
 
-const sendQuestionAnsweredEmail = async (receiverEmail, receiverName, respondentName, questionTitle, answerSnippet) => {
+const sendQuestionAnsweredEmail = async (receiverEmail, receiverName, respondentName, questionTitle, answerSnippet, postId = null) => {
   console.log(`[Email INIT] Preparing QuestionAnswered email for ${receiverEmail} (Author: ${receiverName}, Respondent: ${respondentName})`);
   const subject = `💬 ${respondentName} answered your question on Connect`;
+  const cleanTitle = stripEmailMarkdown(questionTitle || 'Your Question');
   const html = baseTemplate(`
     <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Your Question Has an Answer! 💡</h2>
     <p style="margin:0 0 16px;color:#495057;font-size:15px;line-height:1.7;">
@@ -393,19 +404,19 @@ const sendQuestionAnsweredEmail = async (receiverEmail, receiverName, respondent
 
     <div style="background:#F8FAFC;border-left:4px solid #FF4D00;padding:16px 20px;border-radius:8px;margin-bottom:20px;">
       <p style="margin:0 0 8px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">Question:</p>
-      <p style="margin:0 0 12px;color:#09122E;font-size:14px;font-weight:600;line-height:1.5;">"${questionTitle || 'Your Question'}"</p>
+      <p style="margin:0 0 12px;color:#09122E;font-size:14px;font-weight:600;line-height:1.5;">"${cleanTitle}"</p>
       <p style="margin:0 0 4px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">Answer from ${respondentName}:</p>
       <p style="margin:0;color:#353945;font-size:14px;line-height:1.6;">"${answerSnippet}"</p>
     </div>
 
-    ${ctaButton(`${APP_URL}/share`, 'View Answer →')}
+    ${ctaButton(buildAskSharePostUrl(postId), 'View Answer →')}
   `);
   await sendEmail(receiverEmail, subject, html);
 };
 
 // ─── 5c. Answer Replied Email ───────────────────────────────────────────────
 
-const sendAnswerRepliedEmail = async (receiverEmail, receiverName, replierName, replySnippet) => {
+const sendAnswerRepliedEmail = async (receiverEmail, receiverName, replierName, replySnippet, postId = null) => {
   console.log(`[Email INIT] Preparing AnswerReplied email for ${receiverEmail} (Author: ${receiverName}, Replier: ${replierName})`);
   const subject = `💬 ${replierName} replied to your answer on Connect`;
   const html = baseTemplate(`
@@ -420,7 +431,7 @@ const sendAnswerRepliedEmail = async (receiverEmail, receiverName, replierName, 
       <p style="margin:0;color:#353945;font-size:14px;line-height:1.6;">"${replySnippet}"</p>
     </div>
 
-    ${ctaButton(`${APP_URL}/share`, 'View Reply →')}
+    ${ctaButton(buildAskSharePostUrl(postId), 'View Reply →')}
   `);
   await sendEmail(receiverEmail, subject, html);
 };
@@ -836,13 +847,15 @@ const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate, track
   if (posts && posts.length > 0) {
     postsHtml = `
       <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 24px; border-collapse: separate; border-spacing: 0 10px;">
-        ${posts.map((post, idx) => {
+        ${posts.map((post) => {
           const typeBadge = post.postType === 'share'
             ? `<span style="background:#ECFDF5;color:#047857;font-size:11px;font-weight:700;padding:2px 8px;border-radius:12px;text-transform:uppercase;letter-spacing:0.5px;">Share</span>`
             : `<span style="background:#EFF6FF;color:#1D4ED8;font-size:11px;font-weight:700;padding:2px 8px;border-radius:12px;text-transform:uppercase;letter-spacing:0.5px;">Ask</span>`;
-          const titleText = post.question || post.title || post.content || 'Ask & Share post';
+          const rawTitle = post.question || post.title || post.content || 'Ask & Share post';
+          const titleText = stripEmailMarkdown(rawTitle) || 'Ask & Share post';
           const truncatedTitle = titleText.length > 120 ? titleText.substring(0, 117) + '...' : titleText;
           const authorName = post.userId?.userDetailId?.fullName || post.userId?.userDetailId?.businessName || 'Community Member';
+          const postUrl = buildAskSharePostUrl(post?._id || post?.id || null);
 
           return `
             <tr>
@@ -851,8 +864,11 @@ const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate, track
                   ${typeBadge}
                   <span style="font-size:12px;color:#64748B;">by <strong>${authorName}</strong></span>
                 </div>
-                <a href="${APP_URL}/ask" style="color:#0F172A;font-size:14px;font-weight:600;line-height:1.4;text-decoration:none;display:block;">
+                <a href="${postUrl}" style="color:#0F172A;font-size:14px;font-weight:600;line-height:1.4;text-decoration:none;display:block;margin-bottom:6px;">
                   ${truncatedTitle}
+                </a>
+                <a href="${postUrl}" style="color:#EA650A;font-size:12px;font-weight:600;text-decoration:none;display:inline-block;">
+                  View Discussion →
                 </a>
               </td>
             </tr>
@@ -879,7 +895,7 @@ const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate, track
 
     return baseTemplate(`
       ${resolvedBody}
-      ${ctaButton(`${APP_URL}/ask`, 'Explore Ask & Share →')}
+      ${ctaButton(`${APP_URL}/ask-share`, 'Explore Ask & Share →')}
     `, trackingPixelUrl);
   }
 
@@ -892,7 +908,7 @@ const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate, track
 
     ${postsHtml}
 
-    ${ctaButton(`${APP_URL}/ask`, 'Explore All Questions & Shares →')}
+    ${ctaButton(`${APP_URL}/ask-share`, 'Explore All Questions & Shares →')}
   `, trackingPixelUrl);
 };
 

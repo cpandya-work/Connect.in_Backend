@@ -297,19 +297,16 @@ function getAgeGroup(dateOfBirth) {
   return null;
 }
 
+const SHARE_ITEM_CONDITIONS = [
+  { postType: 'share' },
+  { 'targetSegments.postType': 'share' },
+];
+
 const PROMPT_POST_CONDITIONS = [
   { sharePromptId: { $ne: null } },
   {
     postType: 'share',
     'targetSegments.audienceType': 'specific',
-    'targetSegments.city': true,
-    authorCity: { $ne: null },
-  },
-];
-
-const CITY_ONLY_POST_CONDITIONS = [
-  {
-    'targetSegments.audienceType': 'city',
     'targetSegments.city': true,
     authorCity: { $ne: null },
   },
@@ -350,11 +347,11 @@ const getPosts = asyncHandler(async (req, res) => {
   let queryFilter;
 
   if (!userId) {
-    // Unauthenticated public visitors see public non-city-locked approved posts
+    // Unauthenticated public visitors see asked items of any city, while hiding city-scoped shared items
     queryFilter = {
       $and: [
         { connectionGroupId: null },
-        { $nor: [...PROMPT_POST_CONDITIONS, ...CITY_ONLY_POST_CONDITIONS] },
+        { $nor: [...SHARE_ITEM_CONDITIONS, ...PROMPT_POST_CONDITIONS] },
         {
           $or: [
             { isApproved: true },
@@ -484,7 +481,17 @@ const getPosts = asyncHandler(async (req, res) => {
       ...(userAgeGroup ? [{ 'targetSegments.ageGroups': userAgeGroup }] : []),
     ];
 
-    // City-specific prompt posts must only be visible to users in that post's city (and matching age group)
+    // Shared items are strictly scoped to the user's same city; Asked items are visible from any city
+    const shareCityVisibilityGate = userCityObjectIds.length > 0
+      ? {
+          $or: [
+            { $nor: SHARE_ITEM_CONDITIONS },
+            { authorCity: { $in: userCityObjectIds } },
+          ],
+        }
+      : { $nor: SHARE_ITEM_CONDITIONS };
+
+    // City-specific prompt posts must also match the prompt's target age group
     const promptVisibilityGate = userCityObjectIds.length > 0
       ? {
           $or: [
@@ -497,20 +504,11 @@ const getPosts = asyncHandler(async (req, res) => {
         }
       : { $nor: PROMPT_POST_CONDITIONS };
 
-    // Normal "People in My City" posts (audienceType: 'city') must also stay scoped to the post's city
-    const cityOnlyVisibilityGate = {
-      $or: [
-        { $nor: CITY_ONLY_POST_CONDITIONS },
-        { userId: userId },
-        ...(userCityObjectIds.length > 0 ? [{ authorCity: { $in: userCityObjectIds } }] : []),
-      ],
-    };
-
     queryFilter = {
       $and: [
         { $or: orQueries },
+        shareCityVisibilityGate,
         promptVisibilityGate,
-        cityOnlyVisibilityGate,
         {
           $or: [
             { isApproved: true },
@@ -1053,7 +1051,7 @@ const getMostSharedReels = asyncHandler(async (req, res) => {
     const fallbackPosts = await Post.find({
       isApproved: true,
       _id: { $nin: reels.map(r => r._id) },
-      $nor: [...PROMPT_POST_CONDITIONS, ...CITY_ONLY_POST_CONDITIONS],
+      $nor: [...SHARE_ITEM_CONDITIONS, ...PROMPT_POST_CONDITIONS],
     })
       .populate({
         path: 'userId',
@@ -1265,8 +1263,9 @@ const addPostComment = asyncHandler(async (req, res) => {
               authorEmail,
               authorName,
               commenterName,
-              postWithAuthor.content,
-              text.trim()
+              postWithAuthor.question || postWithAuthor.title || postWithAuthor.content,
+              text.trim(),
+              postId
             ).catch(err => console.error('[AddComment Email Error] Failed:', err));
           } else {
             console.log(`[AddComment Email Skipped] Question author (${authorName}) does not have a valid email.`);
@@ -1396,7 +1395,8 @@ const replyPostComment = asyncHandler(async (req, res) => {
                 authorEmail,
                 authorName,
                 replierName,
-                text.trim()
+                text.trim(),
+                postId
               ).catch(err => console.error('[ReplyComment Email Error] Failed:', err));
             } else {
               console.log(`[ReplyComment Email Skipped] Answer author (${authorName}) does not have a valid email.`);

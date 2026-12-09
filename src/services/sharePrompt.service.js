@@ -7,7 +7,6 @@ const User = require('../models/User.model');
 const UserDetail = require('../models/UserDetail.model');
 const City = require('../models/City.model');
 const Industry = require('../models/Industry.model');
-const Interest = require('../models/Interest.model');
 const Setting = require('../models/Setting.model');
 const { generateAiQuestion, recommendPeopleAndBusinesses } = require('./ai.service');
 const {
@@ -19,7 +18,7 @@ const {
 const SHARE_PROMPTS_SETTINGS_KEY = 'share_prompts_settings';
 const SHARE_PROMPTS_LAST_RUN_KEY = 'last_run_share_prompts';
 const DEFAULT_SHARE_PROMPT_MOBILE = '9840396886';
-const MIN_CITY_CATEGORY_USERS = parseInt(process.env.SHARE_PROMPTS_MIN_CITY_USERS || '100', 10) || 100; // Must be strictly > 100 ("beyond 100" / "over 100")
+const MIN_CITY_CATEGORY_USERS = parseInt(process.env.SHARE_PROMPTS_MIN_CITY_USERS || '500', 10) || 500; // Must be strictly > 500 ("beyond 500 in that city")
 
 const ALL_AGE_BRACKETS = ['20-25', '26-35', '36-50', '51-65', '65+'];
 const VALID_CONTENT_MODES = ['Latest Updates', 'Mixed', 'Evergreen'];
@@ -148,48 +147,41 @@ async function findPromptSenderUser(senderMobile = DEFAULT_SHARE_PROMPT_MOBILE) 
 }
 
 /**
- * Count users in each City for a specific Interest or Industry category.
- * Handles both master record names and ObjectId string references stored on UserDetail
- * for both category (industry/interests) and city fields.
+ * Aggregate UserDetail rows by normalized City (merging duplicate-case City docs).
  */
-async function getCityCountsForCategory(targetType, targetValue, minUsers = MIN_CITY_CATEGORY_USERS) {
-  const cleanVal = String(targetValue || '').trim();
-  if (!cleanVal) return [];
+async function aggregateUsersByCity(userDocs, minUsers = MIN_CITY_CATEGORY_USERS) {
+  if (!Array.isArray(userDocs) || userDocs.length === 0) return [];
 
-  const valueRegex = new RegExp(`^${escapeRegex(cleanVal)}$`, 'i');
-  const LookupModel = targetType === 'industry' ? Industry : Interest;
-  const masterDocs = await LookupModel.find({ name: valueRegex }).select('_id name').lean();
+  const allCities = await City.find({}).select('name isActive').lean();
+  const cityById = new Map(allCities.map(c => [String(c._id), c]));
+  const canonicalByLowerName = new Map();
 
-  const matchCandidates = [valueRegex];
-  for (const doc of masterDocs) {
-    matchCandidates.push(String(doc._id));
-    if (doc.name) matchCandidates.push(new RegExp(`^${escapeRegex(doc.name.trim())}$`, 'i'));
+  for (const c of allCities) {
+    const lower = String(c.name || '').trim().toLowerCase();
+    if (!lower) continue;
+    const prev = canonicalByLowerName.get(lower);
+    const currStartsUpper = c.name && c.name[0] === c.name[0].toUpperCase();
+    const prevStartsUpper = prev?.name && prev.name[0] === prev.name[0].toUpperCase();
+    if (!prev || (!prevStartsUpper && currStartsUpper) || (c.isActive && !prev.isActive)) {
+      canonicalByLowerName.set(lower, c);
+    }
   }
 
-  const field = targetType === 'industry' ? 'industry' : 'interests';
-  const matchedUsers = await UserDetail.find({
-    city: { $exists: true, $ne: null },
-    [field]: { $in: matchCandidates },
-  })
-    .select('city')
-    .lean();
-
-  if (matchedUsers.length === 0) return [];
-
-  const allCities = await City.find({}).select('name').lean();
-  const cityById = new Map(allCities.map(c => [String(c._id), c]));
-  const cityByLowerName = new Map(allCities.map(c => [String(c.name || '').trim().toLowerCase(), c]));
-
   const countsMap = new Map();
-  for (const u of matchedUsers) {
+  for (const u of userDocs) {
     const rawCity = u.city;
     if (!rawCity) continue;
 
     const rawStr = typeof rawCity === 'object' && rawCity._id ? String(rawCity._id) : String(rawCity).trim();
     if (!rawStr) continue;
 
-    let resolvedCity = cityById.get(rawStr) || cityByLowerName.get(rawStr.toLowerCase()) || null;
-    const cityKey = resolvedCity ? String(resolvedCity._id) : `name:${rawStr.toLowerCase()}`;
+    const directCity = cityById.get(rawStr) || null;
+    const lowerName = directCity
+      ? String(directCity.name || '').trim().toLowerCase()
+      : rawStr.toLowerCase();
+    const resolvedCity = canonicalByLowerName.get(lowerName) || directCity || null;
+
+    const cityKey = resolvedCity ? `city:${lowerName}` : `name:${lowerName}`;
     const cityName = resolvedCity ? resolvedCity.name : rawStr;
     const cityId = resolvedCity ? resolvedCity._id : rawStr;
 
@@ -202,15 +194,49 @@ async function getCityCountsForCategory(targetType, targetValue, minUsers = MIN_
   }
 
   return Array.from(countsMap.values())
-    .map(entry => {
-      const metro = isMetroCityName(entry.cityName);
-      return {
-        ...entry,
-        isMetroCity: metro,
-        isEligible: entry.userCount > minUsers,
-      };
-    })
+    .map(entry => ({
+      ...entry,
+      isMetroCity: isMetroCityName(entry.cityName),
+      isEligible: entry.userCount > minUsers,
+    }))
     .sort((a, b) => (b.userCount - a.userCount) || a.cityName.localeCompare(b.cityName));
+}
+
+/**
+ * Count users in each City for a prompt:
+ * - Interest prompts: counts ALL users in each City (> 500 users in that city, across all Interest categories).
+ * - Industry prompts: counts users in each City matching that Industry (> 500 users).
+ */
+async function getCityCountsForCategory(targetType, targetValue, minUsers = MIN_CITY_CATEGORY_USERS) {
+  if (targetType !== 'industry') {
+    const allCityUsers = await UserDetail.find({
+      city: { $exists: true, $ne: null },
+    })
+      .select('city')
+      .lean();
+    return aggregateUsersByCity(allCityUsers, minUsers);
+  }
+
+  const cleanVal = String(targetValue || '').trim();
+  if (!cleanVal) return [];
+
+  const valueRegex = new RegExp(`^${escapeRegex(cleanVal)}$`, 'i');
+  const masterDocs = await Industry.find({ name: valueRegex }).select('_id name').lean();
+
+  const matchCandidates = [valueRegex];
+  for (const doc of masterDocs) {
+    matchCandidates.push(String(doc._id));
+    if (doc.name) matchCandidates.push(new RegExp(`^${escapeRegex(doc.name.trim())}$`, 'i'));
+  }
+
+  const matchedUsers = await UserDetail.find({
+    city: { $exists: true, $ne: null },
+    industry: { $in: matchCandidates },
+  })
+    .select('city')
+    .lean();
+
+  return aggregateUsersByCity(matchedUsers, minUsers);
 }
 
 function shiftDateStr(baseDateStr, deltaDays) {
@@ -481,15 +507,25 @@ async function getSharePromptsAnalytics(filters = {}) {
     }))
     .sort((a, b) => b.dateStr.localeCompare(a.dateStr) || b.queriesRun - a.queriesRun);
 
-  // City x Category eligibility breakdown
+  // City eligibility breakdown (cached once for all Interest prompts since they share total City user counts)
   const seenCombos = new Set();
   const comboResults = [];
+  let cachedInterestCityCounts = null;
   for (const prompt of allPrompts) {
     const key = `${prompt.targetType}:${prompt.targetValue.toLowerCase()}`;
     if (seenCombos.has(key)) continue;
     seenCombos.add(key);
 
-    const cityCounts = await getCityCountsForCategory(prompt.targetType, prompt.targetValue, minUsers);
+    let cityCounts;
+    if (prompt.targetType !== 'industry') {
+      if (!cachedInterestCityCounts) {
+        cachedInterestCityCounts = await getCityCountsForCategory(prompt.targetType, prompt.targetValue, minUsers);
+      }
+      cityCounts = cachedInterestCityCounts;
+    } else {
+      cityCounts = await getCityCountsForCategory(prompt.targetType, prompt.targetValue, minUsers);
+    }
+
     comboResults.push({
       promptCode: prompt.promptCode || '',
       targetType: prompt.targetType,
@@ -838,19 +874,29 @@ function partitionCitiesByEligibility(cityCounts, minUsers, metroOnly = false) {
   return { eligibleCities, skippedCities };
 }
 
+function formatSkippedCitiesSummary(prompt, cityCounts, minUsers, metroOnly = false) {
+  if (cityCounts.length === 0) {
+    return prompt.targetType === 'industry'
+      ? `Skipped: No cities with users found for industry "${prompt.targetValue}"`
+      : 'Skipped: No cities with users found';
+  }
+  if (metroOnly && !cityCounts.some(c => c.isMetroCity && c.userCount > minUsers)) {
+    return prompt.targetType === 'industry'
+      ? `Skipped: No metro city with > ${minUsers} users for industry "${prompt.targetValue}"`
+      : `Skipped: No metro city with > ${minUsers} total users`;
+  }
+  return `Skipped: Highest city (${cityCounts[0].cityName}: ${cityCounts[0].userCount} users) is not > ${minUsers}`;
+}
+
 /**
- * Execute a single prompt across all eligible Cities separately (Category x City > threshold).
+ * Execute a single prompt across all eligible Cities separately (> threshold).
  */
 async function executePromptAcrossEligibleCities(prompt, senderUser, { todayStr = formatLocalDateStr(), minUsers = MIN_CITY_CATEGORY_USERS, metroOnly = false, skipAlreadySharedToday = false } = {}) {
   const cityCounts = await getCityCountsForCategory(prompt.targetType, prompt.targetValue, minUsers);
   const { eligibleCities, skippedCities } = partitionCitiesByEligibility(cityCounts, minUsers, metroOnly);
 
   if (eligibleCities.length === 0) {
-    const summary = cityCounts.length === 0
-      ? `Skipped: No cities with users found for ${prompt.targetType} "${prompt.targetValue}"`
-      : metroOnly && !cityCounts.some(c => c.isMetroCity && c.userCount > minUsers)
-        ? `Skipped: No metro city with > ${minUsers} users for ${prompt.targetType} "${prompt.targetValue}"`
-        : `Skipped: Highest city (${cityCounts[0].cityName}: ${cityCounts[0].userCount} users) is not > ${minUsers}`;
+    const summary = formatSkippedCitiesSummary(prompt, cityCounts, minUsers, metroOnly);
     await SharePrompt.findByIdAndUpdate(prompt._id, { $set: { lastRunSummary: summary } });
     return { shared: 0, createdPostIds: [], eligibleCities: [], skippedCities, summary };
   }
@@ -883,7 +929,7 @@ async function executePromptAcrossEligibleCities(prompt, senderUser, { todayStr 
 }
 
 /**
- * Manually trigger one specific Share Prompt across all eligible Cities (> 100 users).
+ * Manually trigger one specific Share Prompt across all eligible Cities (> 500 users).
  */
 async function shareSinglePromptById(promptId) {
   const prompt = await SharePrompt.findById(promptId);
@@ -937,7 +983,8 @@ function isPromptDueNow(prompt, now = new Date()) {
 
 /**
  * Run scheduled daily Share Prompts.
- * Only adds articles (Interest) / jobs (Industry) to Category x City combos with > 100 users.
+ * Interest prompts publish articles to Cities with > 500 total users;
+ * Industry prompts publish jobs to Industry x City combos with > 500 users.
  * Shares at most 1 post per (Category x City) combo per day.
  */
 async function runDailySharePrompts({ force = false } = {}) {
@@ -994,9 +1041,7 @@ async function runDailySharePrompts({ force = false } = {}) {
     const { eligibleCities } = partitionCitiesByEligibility(cityCounts, settings.minCityUsers, settings.metroOnly);
 
     if (eligibleCities.length === 0) {
-      const summary = cityCounts.length === 0
-        ? `Skipped: No cities with users found for ${prompt.targetType} "${prompt.targetValue}"`
-        : `Skipped: Highest city (${cityCounts[0].cityName}: ${cityCounts[0].userCount} users) is <= ${settings.minCityUsers}`;
+      const summary = formatSkippedCitiesSummary(prompt, cityCounts, settings.minCityUsers, settings.metroOnly);
       await SharePrompt.findByIdAndUpdate(prompt._id, { $set: { lastRunSummary: summary } });
       continue;
     }

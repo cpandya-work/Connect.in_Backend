@@ -99,6 +99,48 @@ const UserDetail = require('../models/UserDetail.model');
 const Post = require('../models/Post.model');
 const City = require('../models/City.model');
 const mongoose = require('mongoose');
+const { findPromptSenderUser } = require('../services/sharePrompt.service');
+
+const TEST_MAILER_REFERENCE_MOBILE = process.env.TEST_MAILER_MOBILE || '9884196886';
+
+/**
+ * Resolve all matching City ObjectIds (case-insensitive) for the test mailer's reference user
+ * (9884196886), falling back only to the recipient's own registered city if needed.
+ */
+async function resolveTestMailerCity(recipientUserDetail) {
+  const refUser = await findPromptSenderUser(TEST_MAILER_REFERENCE_MOBILE);
+  const rawCity = refUser?.userDetailId?.city || recipientUserDetail?.city || null;
+  if (!rawCity) {
+    return { cityIds: [], cityName: '', usedReferenceMobile: false };
+  }
+
+  const rawId = rawCity._id || rawCity;
+  if (!mongoose.Types.ObjectId.isValid(rawId)) {
+    return { cityIds: [], cityName: '', usedReferenceMobile: false };
+  }
+
+  const cityDoc = typeof rawCity === 'object' && rawCity.name
+    ? rawCity
+    : await City.findById(rawId).select('name').lean();
+
+  const idMap = new Map([[String(rawId), new mongoose.Types.ObjectId(rawId)]]);
+  const cityName = cityDoc?.name || '';
+  if (cityName) {
+    const escaped = String(cityName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const matchingCities = await City.find({ name: new RegExp(`^${escaped}$`, 'i') })
+      .select('_id')
+      .lean();
+    for (const c of matchingCities) {
+      if (c?._id) idMap.set(String(c._id), new mongoose.Types.ObjectId(c._id));
+    }
+  }
+
+  return {
+    cityIds: Array.from(idMap.values()),
+    cityName: cityName || 'your registered city',
+    usedReferenceMobile: Boolean(refUser?.userDetailId?.city),
+  };
+}
 
 const getPopupSettingCtrl = asyncHandler(async (req, res) => {
   const setting = await Setting.findOne({ key: 'isPopupEnabled' });
@@ -2417,81 +2459,56 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     html = renderIncompleteProfileEmailHtml(recipientName, configuredBody, trackingPixelUrl);
   } else if (type === 'CITY_INDUSTRY_SNAPSHOT') {
     subject = configuredSubject;
-    const chennaiCity = await City.findOne({ name: /chennai/i }).lean();
-    let matches = [];
-    if (chennaiCity) {
-      matches = await UserDetail.find({
-        city: chennaiCity._id,
-        fullName: { $exists: true, $ne: '' }
-      })
-        .sort({ _id: -1 })
-        .limit(5)
-        .select('fullName position company')
-        .lean();
+    const { cityIds, cityName } = await resolveTestMailerCity(recipientUserDetail);
+    if (cityIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: `No registered city found for test user ${TEST_MAILER_REFERENCE_MOBILE} or recipient ${email}.`
+      });
     }
-    // Fallback: if no records in Chennai or recipient has city, try recipient's city
-    if (matches.length === 0 && recipientUserDetail?.city) {
-      matches = await UserDetail.find({
-        city: recipientUserDetail.city,
-        fullName: { $exists: true, $ne: '' }
-      })
-        .sort({ _id: -1 })
-        .limit(5)
-        .select('fullName position company')
-        .lean();
-    }
-    // Fallback: take latest records across all cities
+    const matches = await UserDetail.find({
+      city: { $in: cityIds },
+      fullName: { $exists: true, $ne: '' }
+    })
+      .sort({ _id: -1 })
+      .limit(5)
+      .select('fullName position company')
+      .lean();
+
     if (matches.length === 0) {
-      matches = await UserDetail.find({
-        fullName: { $exists: true, $ne: '' }
-      })
-        .sort({ _id: -1 })
-        .limit(5)
-        .select('fullName position company')
-        .lean();
+      return res.status(400).json({
+        success: false,
+        message: `No members found in ${cityName} (city of ${TEST_MAILER_REFERENCE_MOBILE}) to preview in test mail.`
+      });
     }
     html = renderCityIndustrySnapshotEmailHtml(recipientName, matches, configuredBody, trackingPixelUrl);
   } else if (type === 'ASK_SHARE') {
     subject = configuredSubject;
-    let testPosts = [];
-    const chennaiCity = await City.findOne({ name: /chennai/i }).lean();
-    if (chennaiCity) {
-      testPosts = await Post.find({
-        authorCity: chennaiCity._id,
-        isApproved: true
-      })
-        .sort({ createdAt: -1 })
-        .limit(10)
-        .populate({
-          path: 'userId',
-          populate: { path: 'userDetailId', select: 'fullName businessName' }
-        })
-        .lean();
+    const { cityIds, cityName } = await resolveTestMailerCity(recipientUserDetail);
+    if (cityIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: `No registered city found for test user ${TEST_MAILER_REFERENCE_MOBILE} or recipient ${email}.`
+      });
     }
-    // Fallback: if no posts in Chennai, try recipient's city
-    if (testPosts.length === 0 && recipientUserDetail?.city) {
-      testPosts = await Post.find({
-        authorCity: recipientUserDetail.city,
-        isApproved: true
+    const testPosts = await Post.find({
+      authorCity: { $in: cityIds },
+      isApproved: true,
+      connectionGroupId: null
+    })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .populate({
+        path: 'userId',
+        populate: { path: 'userDetailId', select: 'fullName businessName' }
       })
-        .sort({ createdAt: -1 })
-        .limit(10)
-        .populate({
-          path: 'userId',
-          populate: { path: 'userDetailId', select: 'fullName businessName' }
-        })
-        .lean();
-    }
-    // Fallback: take latest approved posts across all cities
+      .lean();
+
     if (testPosts.length === 0) {
-      testPosts = await Post.find({ isApproved: true })
-        .sort({ createdAt: -1 })
-        .limit(10)
-        .populate({
-          path: 'userId',
-          populate: { path: 'userDetailId', select: 'fullName businessName' }
-        })
-        .lean();
+      return res.status(400).json({
+        success: false,
+        message: `No approved Ask & Share posts found in ${cityName} (city of ${TEST_MAILER_REFERENCE_MOBILE}).`
+      });
     }
     html = renderAskShareEmailHtml(recipientName, testPosts, configuredBody, trackingPixelUrl);
   } else if (type === 'OFFER_OF_THE_DAY') {
@@ -2960,7 +2977,7 @@ const triggerDailySharePromptsCtrl = asyncHandler(async (req, res) => {
   const result = await runDailySharePrompts({ force: true });
   const msg = result.shared > 0
     ? `Published ${result.shared} share prompt post(s) for today`
-    : (result.message || 'No eligible Category × City combos (> 100 users) found');
+    : (result.message || 'No eligible cities (> 500 users) found');
   success(res, result, msg);
 });
 

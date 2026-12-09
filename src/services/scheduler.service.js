@@ -430,10 +430,11 @@ const scheduleAskShareMailers = async () => {
         return cityPostsCache.get(cityKey);
       }
 
-      // Query posts posted today in this city
+      // Query posts posted today in this city (publicly accessible, not inside private connection groups)
       const todayPosts = await Post.find({
         authorCity: cityId,
         isApproved: true,
+        connectionGroupId: null,
         createdAt: { $gte: startOfToday }
       })
         .sort({ createdAt: -1 })
@@ -452,6 +453,7 @@ const scheduleAskShareMailers = async () => {
         const previousPosts = await Post.find({
           authorCity: cityId,
           isApproved: true,
+          connectionGroupId: null,
           createdAt: { $lt: startOfToday }
         })
           .sort({ createdAt: -1 })
