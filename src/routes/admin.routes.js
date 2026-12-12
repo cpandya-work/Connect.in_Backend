@@ -105,6 +105,11 @@ const {
   updateScheduledMailersSettingsCtrl,
   triggerSundayCronCtrl,
   triggerProcessQueueCtrl,
+  getMailerAnalyticsCtrl,
+  pauseScheduledMailersCtrl,
+  resumeScheduledMailersCtrl,
+  clearScheduledMailerQueueCtrl,
+  exportScheduledMailerLogsCtrl,
   getOfferCategoriesListCtrl,
   createOfferCategoryCtrl,
   downloadBusinessDocumentCtrl,
@@ -394,6 +399,11 @@ router.get('/scheduled-mailers/settings', getScheduledMailersSettingsCtrl);
 router.put('/scheduled-mailers/settings', updateScheduledMailersSettingsCtrl);
 router.post('/scheduled-mailers/trigger-sunday', triggerSundayCronCtrl);
 router.post('/scheduled-mailers/process-queue', triggerProcessQueueCtrl);
+router.get('/scheduled-mailers/analytics', getMailerAnalyticsCtrl);
+router.post('/scheduled-mailers/pause', pauseScheduledMailersCtrl);
+router.post('/scheduled-mailers/resume', resumeScheduledMailersCtrl);
+router.post('/scheduled-mailers/clear-queue', clearScheduledMailerQueueCtrl);
+router.get('/scheduled-mailers/export-logs', exportScheduledMailerLogsCtrl);
 
 // Share Prompts routes
 router.get('/share-prompts', getSharePromptsCtrl);

@@ -9,8 +9,8 @@ const { runDailySharePrompts } = require('../services/sharePrompt.service');
 const initCronJobs = () => {
   console.log('[Cron] Initializing scheduled mailer cron jobs...');
 
-  // 1. Dynamic Scheduler Checker (runs every minute: * * * * *)
-  // Checks admin-configured daysOfWeek, sendTime, and specificDate for all mailers and daily share prompts.
+  // 1. Dynamic Scheduler Checker & Per-Minute Queue Processor (runs every minute: * * * * *)
+  // Checks configured mailer schedules, Share Prompts, and sends up to `emailsPerMinute` queued emails.
   cron.schedule('* * * * *', async () => {
     try {
       await runDynamicScheduledMailers();
@@ -23,10 +23,7 @@ const initCronJobs = () => {
     } catch (err) {
       console.error('[Cron] Error running daily share prompts:', err);
     }
-  });
 
-  // 2. Queue Processor (runs every 15 minutes to promptly deliver due queued emails)
-  cron.schedule('*/15 * * * *', async () => {
     try {
       await processMailQueue();
     } catch (err) {

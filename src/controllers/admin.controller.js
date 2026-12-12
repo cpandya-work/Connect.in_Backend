@@ -2421,6 +2421,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     isScheduledMailerType,
     getSmtpConfig,
     buildEmailOpenPixelUrl,
+    wrapEmailLinksWithClickTracking,
     renderIncompleteProfileEmailHtml,
     renderCityIndustrySnapshotEmailHtml,
     renderOfferOfTheDayEmailHtml,
@@ -2538,7 +2539,11 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
   }
 
   try {
-    await sendEmail(email, subject, html, {
+    const trackedHtml = wrapEmailLinksWithClickTracking(html, {
+      userId: recipientUserDetail?._id || '',
+      type,
+    });
+    await sendEmail(email, subject, trackedHtml, {
       useScheduledSmtp,
       throwOnError: true,
     });
@@ -2591,7 +2596,11 @@ const testCardEmailCtrl = asyncHandler(async (req, res) => {
   const html = renderOfferOfTheDayEmailHtml('Test User', offer, configuredBody);
 
   try {
-    await sendEmail(email, subject, html, {
+    const trackedHtml = wrapEmailLinksWithClickTracking(html, {
+      userId: recipientUserDetail?._id || '',
+      type,
+    });
+    await sendEmail(email, subject, trackedHtml, {
       useScheduledSmtp,
       throwOnError: true,
     });
@@ -2607,9 +2616,11 @@ const testCardEmailCtrl = asyncHandler(async (req, res) => {
 });
 
 const getScheduledMailersSettingsCtrl = asyncHandler(async (req, res) => {
+  const { DEFAULT_EMAILS_PER_MINUTE, normalizeEmailsPerMinute } = require('../services/scheduler.service');
   let setting = await Setting.findOne({ key: 'scheduled_mailers_settings' });
 
   const defaultSettings = {
+    emailsPerMinute: DEFAULT_EMAILS_PER_MINUTE,
     INCOMPLETE_PROFILE: {
       isEnabled: true,
       subject: 'Action Required: Complete your Connect India profile! 🚀',
@@ -2663,23 +2674,37 @@ const getScheduledMailersSettingsCtrl = asyncHandler(async (req, res) => {
     }
   };
 
-  const settings = setting && setting.value ? {
+  const rawSettings = setting && setting.value ? {
     ...defaultSettings,
     ...setting.value
   } : defaultSettings;
+  const settings = {
+    ...rawSettings,
+    emailsPerMinute: normalizeEmailsPerMinute(rawSettings.emailsPerMinute),
+  };
 
   success(res, { settings }, 'Scheduled mailer settings retrieved successfully');
 });
 
 const updateScheduledMailersSettingsCtrl = asyncHandler(async (req, res) => {
+  const { normalizeEmailsPerMinute } = require('../services/scheduler.service');
   const { settings } = req.body;
   if (!settings || typeof settings !== 'object') {
     return res.status(400).json({ success: false, message: 'Settings object is required' });
   }
 
+  const existing = await Setting.findOne({ key: 'scheduled_mailers_settings' }).lean();
+  const merged = {
+    ...(existing?.value && typeof existing.value === 'object' ? existing.value : {}),
+    ...settings,
+  };
+  merged.emailsPerMinute = normalizeEmailsPerMinute(
+    settings.emailsPerMinute !== undefined ? settings.emailsPerMinute : existing?.value?.emailsPerMinute
+  );
+
   const updatedSetting = await Setting.findOneAndUpdate(
     { key: 'scheduled_mailers_settings' },
-    { value: settings },
+    { value: merged },
     { upsert: true, new: true }
   );
 
@@ -2706,6 +2731,56 @@ const triggerProcessQueueCtrl = asyncHandler(async (req, res) => {
   const result = await processMailQueue();
 
   success(res, result, 'Mail queue processed successfully');
+});
+
+const {
+  getMailerAnalytics,
+  setMailersPauseState,
+  clearPendingMailQueue,
+  exportSentMailerLogsCsv,
+} = require('../services/mailerAnalytics.service');
+
+// GET /api/admin/scheduled-mailers/analytics
+const getMailerAnalyticsCtrl = asyncHandler(async (req, res) => {
+  const { type = 'ALL', range = '7d' } = req.query;
+  const data = await getMailerAnalytics({ type, range });
+  success(res, data, 'Mailer analytics retrieved successfully');
+});
+
+// POST /api/admin/scheduled-mailers/pause
+const pauseScheduledMailersCtrl = asyncHandler(async (req, res) => {
+  const { type = 'ALL' } = req.body || {};
+  const result = await setMailersPauseState({ type, paused: true });
+  success(res, result, result.message);
+});
+
+// POST /api/admin/scheduled-mailers/resume
+const resumeScheduledMailersCtrl = asyncHandler(async (req, res) => {
+  const { type = 'ALL' } = req.body || {};
+  const result = await setMailersPauseState({ type, paused: false });
+  success(res, result, result.message);
+});
+
+// POST /api/admin/scheduled-mailers/clear-queue
+const clearScheduledMailerQueueCtrl = asyncHandler(async (req, res) => {
+  const { type = 'ALL' } = req.body || {};
+  const result = await clearPendingMailQueue({ type });
+  success(res, result, result.message);
+});
+
+// GET /api/admin/scheduled-mailers/export-logs
+const exportScheduledMailerLogsCtrl = asyncHandler(async (req, res) => {
+  const { type = 'ALL', range = '7d', passcode = '' } = req.query;
+  if (String(passcode || '').trim() !== '5533') {
+    return res.status(403).json({
+      success: false,
+      message: 'Invalid passcode for downloading mailer logs.',
+    });
+  }
+  const { csv, filename } = await exportSentMailerLogsCsv({ type, range });
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  return res.status(200).send(`\uFEFF${csv}`);
 });
 
 const OfferCategory = require('../models/OfferCategory.model');
@@ -3102,4 +3177,9 @@ module.exports = {
   updateSharePromptSettingsCtrl,
   triggerSingleSharePromptCtrl,
   triggerDailySharePromptsCtrl,
+  getMailerAnalyticsCtrl,
+  pauseScheduledMailersCtrl,
+  resumeScheduledMailersCtrl,
+  clearScheduledMailerQueueCtrl,
+  exportScheduledMailerLogsCtrl,
 };

@@ -73,6 +73,54 @@ const verifyEmailTrackSignature = ({ userId, type, mailId = '', ts = '', sig = '
   return crypto.timingSafeEqual(a, b);
 };
 
+const signEmailClickPayload = ({ userId = '', type, mailId = '', ts = '', url = '' }) => {
+  const payload = `click:${String(userId || '')}:${String(type || '')}:${String(mailId || '')}:${String(ts || '')}:${String(url || '')}`;
+  return crypto.createHmac('sha256', EMAIL_TRACK_SECRET).update(payload).digest('hex').slice(0, 32);
+};
+
+const verifyEmailClickSignature = ({ userId = '', type, mailId = '', ts = '', url = '', sig = '' }) => {
+  if (!type || !url || !sig) return false;
+  const expected = signEmailClickPayload({ userId, type, mailId, ts, url });
+  const a = Buffer.from(String(sig), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
+const buildEmailClickUrl = ({ userId = '', type, mailId = '', ts = Date.now(), url }) => {
+  if (!type || !url) return url || '';
+  const uid = userId ? String(userId) : '';
+  const mid = mailId ? String(mailId) : '';
+  const timestamp = String(ts);
+  const sig = signEmailClickPayload({ userId: uid, type, mailId: mid, ts: timestamp, url });
+  const params = new URLSearchParams({
+    type,
+    url,
+    ts: timestamp,
+    sig,
+  });
+  if (uid) params.set('userId', uid);
+  if (mid) params.set('mailId', mid);
+  return `${IMAGE_BASE_URL}/api/list/email-click?${params.toString()}`;
+};
+
+const wrapEmailLinksWithClickTracking = (html, { userId = '', type, mailId = '', ts = Date.now() } = {}) => {
+  if (!html || !type) return html;
+  return String(html).replace(/<a\b([^>]*?)\bhref=(["'])(https?:\/\/[^"']+)\2([^>]*)>/gi, (full, before, quote, rawHref, after) => {
+    const cleanHref = rawHref.replace(/&amp;/g, '&').trim();
+    if (
+      !cleanHref ||
+      cleanHref.includes('/api/list/email-click') ||
+      cleanHref.includes('/api/list/email-open') ||
+      /unsubscribe/i.test(cleanHref)
+    ) {
+      return full;
+    }
+    const trackedUrl = buildEmailClickUrl({ userId, type, mailId, ts, url: cleanHref });
+    return `<a${before}href=${quote}${trackedUrl}${quote}${after}>`;
+  });
+};
+
 const buildEmailOpenPixelUrl = ({ userId, type, mailId = '', ts = Date.now() }) => {
   if (!userId || !type) return '';
   const uid = String(userId);
@@ -955,6 +1003,9 @@ module.exports = {
   getSmtpConfig,
   buildEmailOpenPixelUrl,
   verifyEmailTrackSignature,
+  verifyEmailClickSignature,
+  buildEmailClickUrl,
+  wrapEmailLinksWithClickTracking,
   appendTrackingPixelToHtml,
   baseTemplate,
   sendRegistrationEmail,

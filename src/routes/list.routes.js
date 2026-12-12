@@ -1,6 +1,6 @@
 const express = require('express');
 const { protect, optionalAuth } = require('../middlewares/auth.middleware');
-const { listCityCtrl, listSkillCtrl, listInterestCtrl, listHabitsCtrl, listCompaniesCtrl, listIndustriesCtrl, listCardsCtrl, listAuthBannersCtrl, listSportCtrl, listPositionsCtrl, getPopupOfferCtrl, getFeaturedOfferCtrl, clickCardCtrl, listBusinessCategoriesCtrl, listOfferCategoriesCtrl, trackEmailOpenCtrl } = require('../controllers/list.controller');
+const { listCityCtrl, listSkillCtrl, listInterestCtrl, listHabitsCtrl, listCompaniesCtrl, listIndustriesCtrl, listCardsCtrl, listAuthBannersCtrl, listSportCtrl, listPositionsCtrl, getPopupOfferCtrl, getFeaturedOfferCtrl, clickCardCtrl, listBusinessCategoriesCtrl, listOfferCategoriesCtrl, trackEmailOpenCtrl, trackEmailClickCtrl } = require('../controllers/list.controller');
 
 const router = express.Router();
 
@@ -16,6 +16,7 @@ router.get('/featured-offer', optionalAuth, getFeaturedOfferCtrl);
 router.post('/cards/:id/click', optionalAuth, clickCardCtrl);
 router.get('/email-open', trackEmailOpenCtrl);
 router.head('/email-open', trackEmailOpenCtrl);
+router.get('/email-click', trackEmailClickCtrl);
 
 router.use(protect);
 

@@ -15,7 +15,8 @@ const BusinessCategoryModel = require("../models/BusinessCategory.model");
 const OfferCategoryModel = require("../models/OfferCategory.model");
 const MailQueue = require("../models/MailQueue.model");
 const EmailOpen = require("../models/EmailOpen.model");
-const { verifyEmailTrackSignature } = require("../services/email.service");
+const EmailClick = require("../models/EmailClick.model");
+const { verifyEmailTrackSignature, verifyEmailClickSignature } = require("../services/email.service");
 const asyncHandler = require("../utils/asyncHandler");
 const { success } = require("../utils/response");
 
@@ -458,25 +459,100 @@ const trackEmailOpenCtrl = (req, res) => {
         .split(',')[0]
         .trim();
 
-      await EmailOpen.updateOne(
-        { userId, type },
-        {
-          $setOnInsert: {
-            userId,
-            type,
-            mailQueueId: mailId && mongoose.Types.ObjectId.isValid(mailId) ? mailId : null,
-            openedAt: new Date(),
-            userAgent: String(req.get('user-agent') || '').slice(0, 500),
-            ip: clientIp.slice(0, 100),
+      const now = new Date();
+      const validMailId = mailId && mongoose.Types.ObjectId.isValid(mailId) ? mailId : null;
+      await Promise.all([
+        EmailOpen.updateOne(
+          { userId, type },
+          {
+            $setOnInsert: {
+              userId,
+              type,
+              mailQueueId: validMailId,
+              openedAt: now,
+              userAgent: String(req.get('user-agent') || '').slice(0, 500),
+              ip: clientIp.slice(0, 100),
+            },
           },
-        },
-        { upsert: true }
-      );
+          { upsert: true }
+        ),
+        validMailId
+          ? MailQueue.updateOne(
+              { _id: validMailId, openedAt: null },
+              { $set: { openedAt: now } }
+            )
+          : Promise.resolve(),
+      ]);
       console.log(`[EmailOpen] Tracked type=${type} userId=${userId}`);
     } catch (err) {
       if (err?.code !== 11000) {
         console.error('Error recording email open:', err.message);
       }
+    }
+  });
+};
+
+/**
+ * Signed redirect endpoint for email links that records genuine user clicks on MailQueue & EmailClick.
+ */
+const trackEmailClickCtrl = (req, res) => {
+  const query = req.query || {};
+  const userId = query.userId || query.uid || '';
+  const type = query.type || '';
+  const mailId = query.mailId || query.mid || '';
+  const ts = query.ts || '';
+  const rawUrl = query.url || '';
+  const sig = query.sig || '';
+
+  if (
+    !ALLOWED_EMAIL_TRACK_TYPES.has(type) ||
+    !/^https?:\/\//i.test(rawUrl) ||
+    !verifyEmailClickSignature({ userId, type, mailId, ts, url: rawUrl, sig })
+  ) {
+    return res.status(400).send('Invalid or expired tracking link');
+  }
+
+  res.redirect(302, rawUrl);
+
+  setImmediate(async () => {
+    try {
+      const userAgent = String(req.get('user-agent') || '').trim();
+      const purposeHeaders = [req.get('purpose'), req.get('sec-purpose'), req.get('x-purpose'), req.get('x-moz')]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!userAgent || BOT_USER_AGENT_REGEX.test(userAgent) || purposeHeaders.includes('prefetch') || purposeHeaders.includes('preview')) {
+        return;
+      }
+
+      const clientIp = (req.headers['x-forwarded-for'] || req.ip || '')
+        .toString()
+        .split(',')[0]
+        .trim();
+      const validMailId = mailId && mongoose.Types.ObjectId.isValid(mailId) ? mailId : null;
+      const validUserId = userId && mongoose.Types.ObjectId.isValid(userId) ? userId : null;
+      const now = new Date();
+
+      await Promise.all([
+        EmailClick.create({
+          userId: validUserId,
+          type,
+          mailQueueId: validMailId,
+          targetUrl: rawUrl.slice(0, 1000),
+          clickedAt: now,
+          userAgent: userAgent.slice(0, 500),
+          ip: clientIp.slice(0, 100),
+        }),
+        validMailId
+          ? MailQueue.updateOne(
+              { _id: validMailId },
+              { $inc: { clickCount: 1 }, $set: { lastClickedAt: now } }
+            )
+          : Promise.resolve(),
+      ]);
+      console.log(`[EmailClick] Tracked type=${type} mailId=${validMailId || '-'} url=${rawUrl.slice(0, 80)}`);
+    } catch (err) {
+      console.error('Error recording email click:', err.message);
     }
   });
 };
@@ -498,4 +574,5 @@ module.exports = {
   listBusinessCategoriesCtrl,
   listOfferCategoriesCtrl,
   trackEmailOpenCtrl,
+  trackEmailClickCtrl,
 };

@@ -9,6 +9,7 @@ const {
   sendEmail,
   isScheduledMailerType,
   buildEmailOpenPixelUrl,
+  wrapEmailLinksWithClickTracking,
   appendTrackingPixelToHtml,
   renderIncompleteProfileEmailHtml,
   renderCityIndustrySnapshotEmailHtml,
@@ -16,19 +17,47 @@ const {
   renderAskShareEmailHtml,
 } = require('./email.service');
 
+const ALL_MAILER_TYPES = ['INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
+const DEFAULT_EMAILS_PER_MINUTE = 200;
+
+function normalizeEmailsPerMinute(val) {
+  const num = parseInt(val, 10);
+  if (!Number.isFinite(num) || num < 1) return DEFAULT_EMAILS_PER_MINUTE;
+  return Math.min(5000, num);
+}
+
+let isQueueProcessing = false;
+
 /**
- * Build a queued mail payload with a pre-generated ObjectId and footer open-tracking pixel URL.
+ * Determine active (non-paused & enabled) mailer types from scheduled_mailers_settings.
+ */
+async function getActiveUnpausedMailerTypes() {
+  const settingDoc = await Setting.findOne({ key: 'scheduled_mailers_settings' }).lean();
+  const val = settingDoc?.value || {};
+  if (val.globalPaused === true) return [];
+  return ALL_MAILER_TYPES.filter((type) => {
+    const cfg = val[type];
+    if (!cfg) return true; // default enabled when not yet configured
+    return cfg.isEnabled !== false && cfg.isPaused !== true;
+  });
+}
+
+/**
+ * Build a queued mail payload with a pre-generated ObjectId, click-tracked links,
+ * and footer open-tracking pixel URL.
  */
 function buildQueuedMailItem({ userId, recipient, recipientName, subject, type, scheduledFor, renderHtml }) {
   const _id = new mongoose.Types.ObjectId();
   const trackingPixelUrl = userId ? buildEmailOpenPixelUrl({ userId, type, mailId: _id }) : '';
+  const rawHtml = renderHtml(trackingPixelUrl);
+  const trackedHtml = wrapEmailLinksWithClickTracking(rawHtml, { userId, type, mailId: _id });
   return {
     _id,
     userId: userId || null,
     recipient,
     recipientName,
     subject,
-    html: renderHtml(trackingPixelUrl),
+    html: trackedHtml,
     type,
     scheduledFor,
     status: 'pending'
@@ -133,11 +162,21 @@ const getMailerSetting = async (type) => {
       }
     };
     if (!setting || !setting.value || !setting.value[type]) {
-      return defaultSettings[type];
+      const globalPaused = Boolean(setting?.value?.globalPaused);
+      return {
+        ...defaultSettings[type],
+        isEnabled: globalPaused ? false : defaultSettings[type].isEnabled,
+        isPaused: globalPaused,
+      };
     }
+    const globalPaused = Boolean(setting.value.globalPaused);
+    const cfg = setting.value[type];
+    const isPaused = globalPaused || cfg.isPaused === true || cfg.isEnabled === false;
     return {
       ...defaultSettings[type],
-      ...setting.value[type]
+      ...cfg,
+      isPaused,
+      isEnabled: !isPaused && cfg.isEnabled !== false,
     };
   } catch (err) {
     console.error(`Error fetching setting for ${type}:`, err);
@@ -512,24 +551,41 @@ const scheduleAskShareMailers = async () => {
 
 /**
  * 4. Mail Queue Processor
- * Runs hourly. Fetches all pending emails whose scheduled time has passed
- * and sends them out in small concurrent batches.
+ * Runs every minute. Fetches up to `emailsPerMinute` pending emails whose scheduled
+ * time has passed and sends them out in small concurrent batches.
  */
 const processMailQueue = async () => {
+  if (isQueueProcessing) {
+    console.log('[Scheduler] Previous mail queue batch is still running. Skipping overlapping tick.');
+    return { sent: 0, skipped: 0, failed: 0, busy: true };
+  }
+  isQueueProcessing = true;
+
   try {
+    const [activeTypes, settingDoc] = await Promise.all([
+      getActiveUnpausedMailerTypes(),
+      Setting.findOne({ key: 'scheduled_mailers_settings' }).lean(),
+    ]);
+    if (activeTypes.length === 0) {
+      console.log('[Scheduler] All mailers are paused. Skipping queue processing.');
+      return { sent: 0, skipped: 0, failed: 0, paused: true };
+    }
+
+    const emailsPerMinute = normalizeEmailsPerMinute(settingDoc?.value?.emailsPerMinute);
     const now = new Date();
-    // Fetch pending mails that are due (limit to 500 per hourly run to be safe)
+    // Fetch pending mails that are due for active/unpaused types capped by configured emailsPerMinute
     const pendingMails = await MailQueue.find({
       status: 'pending',
+      type: { $in: activeTypes },
       scheduledFor: { $lte: now }
-    }).limit(500);
+    }).limit(emailsPerMinute);
 
     const total = pendingMails.length;
     if (total === 0) {
-      return { sent: 0, skipped: 0, failed: 0 };
+      return { sent: 0, skipped: 0, failed: 0, batchLimit: emailsPerMinute };
     }
 
-    console.log(`[Scheduler] Processing ${total} pending emails in queue...`);
+    console.log(`[Scheduler] Processing ${total} pending emails in queue (speed limit: ${emailsPerMinute}/min)...`);
 
     let sent = 0;
     let skipped = 0;
@@ -537,7 +593,15 @@ const processMailQueue = async () => {
 
     const BATCH_SIZE = 50;
     for (let i = 0; i < total; i += BATCH_SIZE) {
-      const batch = pendingMails.slice(i, i + BATCH_SIZE);
+      // Re-check pause state between batches so clicking Pause mid-send stops remaining batches immediately
+      const currentActiveSet = new Set(await getActiveUnpausedMailerTypes());
+      if (currentActiveSet.size === 0) {
+        console.log('[Scheduler] Mailers paused mid-run. Halting remaining batches.');
+        break;
+      }
+
+      const batch = pendingMails.slice(i, i + BATCH_SIZE).filter(m => currentActiveSet.has(m.type));
+      if (batch.length === 0) continue;
 
       await Promise.all(batch.map(async (mail) => {
         // Dynamic skip check for incomplete profiles:
@@ -565,6 +629,13 @@ const processMailQueue = async () => {
             });
             htmlToSend = appendTrackingPixelToHtml(htmlToSend, trackingPixelUrl);
           }
+          if (htmlToSend && !htmlToSend.includes('/api/list/email-click')) {
+            htmlToSend = wrapEmailLinksWithClickTracking(htmlToSend, {
+              userId: mail.userId,
+              type: mail.type,
+              mailId: mail._id
+            });
+          }
           await sendEmail(mail.recipient, mail.subject, htmlToSend, {
             useScheduledSmtp: isScheduledMailerType(mail.type),
             throwOnError: true,
@@ -586,10 +657,12 @@ const processMailQueue = async () => {
     }
 
     console.log(`[Scheduler] Queue processing completed: Sent ${sent}, Skipped ${skipped}, Failed ${failed}`);
-    return { sent, skipped, failed };
+    return { sent, skipped, failed, batchLimit: emailsPerMinute };
   } catch (err) {
     console.error('[Scheduler] Error processing mail queue:', err);
     throw err;
+  } finally {
+    isQueueProcessing = false;
   }
 };
 
@@ -603,20 +676,37 @@ const runDynamicScheduledMailers = async () => {
   try {
     const settingDoc = await Setting.findOne({ key: 'scheduled_mailers_settings' });
     const settings = settingDoc?.value || {};
+    if (settings.globalPaused === true) {
+      return;
+    }
 
     const now = new Date();
-    // Using local/configured time
-    const currentDay = now.getDay(); // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
-    const currentHours = String(now.getHours()).padStart(2, '0');
-    const currentMinutes = String(now.getMinutes()).padStart(2, '0');
+    const istParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    const istMap = {};
+    for (const p of istParts) {
+      if (p.type !== 'literal') istMap[p.type] = p.value;
+    }
+    const weekdayLookup = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const currentDay = weekdayLookup[istMap.weekday] ?? now.getDay();
+    const currentHours = istMap.hour === '24' ? '00' : istMap.hour;
+    const currentMinutes = istMap.minute;
     const currentTimeStr = `${currentHours}:${currentMinutes}`;
-    const todayDateStr = now.toISOString().split('T')[0];
+    const todayDateStr = `${istMap.year}-${istMap.month}-${istMap.day}`;
 
     const mailerTypes = ['CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
 
     for (const type of mailerTypes) {
       const config = settings[type];
-      if (!config || !config.isEnabled) continue;
+      if (!config || config.isEnabled === false || config.isPaused === true) continue;
 
       const sendTime = config.sendTime || '09:00';
       const daysOfWeek = Array.isArray(config.daysOfWeek) ? config.daysOfWeek : [0];
@@ -675,6 +765,10 @@ const runDynamicScheduledMailers = async () => {
 };
 
 module.exports = {
+  ALL_MAILER_TYPES,
+  DEFAULT_EMAILS_PER_MINUTE,
+  normalizeEmailsPerMinute,
+  getMailerSetting,
   scheduleIncompleteProfiles,
   scheduleCityIndustrySnapshots,
   scheduleOfferOfTheDay,
