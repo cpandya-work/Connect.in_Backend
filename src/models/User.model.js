@@ -23,6 +23,7 @@ const userSchema = new mongoose.Schema({
   },
   lastLocationUpdate: { type: Date, default: Date.now },
   lastActiveAt: { type: Date, default: Date.now },
+  lastEmailOpenedAt: { type: Date, default: null },
 }, { timestamps: true });
 
 // Create geospatial index for location queries

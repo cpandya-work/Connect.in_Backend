@@ -67,5 +67,6 @@ const mailQueueSchema = new mongoose.Schema({
 // Create indexes for fast querying of scheduled sends and analytics
 mailQueueSchema.index({ status: 1, scheduledFor: 1 });
 mailQueueSchema.index({ type: 1, status: 1, sentAt: -1 });
+mailQueueSchema.index({ openedAt: -1 });
 
 module.exports = mongoose.model('MailQueue', mailQueueSchema);

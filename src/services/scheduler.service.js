@@ -4,6 +4,7 @@ const UserDetail = require('../models/UserDetail.model');
 const Card = require('../models/Card.model');
 const Post = require('../models/Post.model');
 const MailQueue = require('../models/MailQueue.model');
+const EmailOpen = require('../models/EmailOpen.model');
 const Setting = require('../models/Setting.model');
 const Industry = require('../models/Industry.model');
 const Company = require('../models/Company.model');
@@ -863,6 +864,119 @@ const runDynamicScheduledMailers = async () => {
   }
 };
 
+let isOpenSyncRunning = false;
+const OPEN_SYNC_SETTING_KEY = 'last_email_open_active_sync_at';
+
+/**
+ * 6. Hourly batch process: sync email opens (from MailQueue & EmailOpen)
+ * to `users.lastActiveAt` and `users.lastEmailOpenedAt` using `$max` so newer app activity
+ * is preserved while every opener is treated as active in Broadcast Notification windows.
+ */
+const syncOpenedEmailActiveUsers = async ({ since = null } = {}) => {
+  if (isOpenSyncRunning) {
+    return { skipped: true, updatedUsers: 0 };
+  }
+
+  isOpenSyncRunning = true;
+  const runStartedAt = new Date();
+
+  try {
+    let windowStart = since ? new Date(since) : null;
+    if (!windowStart) {
+      const checkpointDoc = await Setting.findOne({ key: OPEN_SYNC_SETTING_KEY }).lean();
+      if (checkpointDoc?.value) {
+        const parsed = new Date(checkpointDoc.value);
+        if (!Number.isNaN(parsed.getTime())) {
+          // 5-minute overlap buffer ensures opens near the boundary are never skipped
+          windowStart = new Date(parsed.getTime() - 5 * 60 * 1000);
+        }
+      }
+    }
+
+    const openMatch = windowStart
+      ? { userId: { $ne: null }, openedAt: { $ne: null, $gte: windowStart } }
+      : { userId: { $ne: null }, openedAt: { $ne: null } };
+
+    const [queueOpens, uniqueOpens] = await Promise.all([
+      MailQueue.aggregate([
+        { $match: openMatch },
+        { $group: { _id: '$userId', latestOpenedAt: { $max: '$openedAt' } } },
+      ]),
+      EmailOpen.aggregate([
+        { $match: openMatch },
+        { $group: { _id: '$userId', latestOpenedAt: { $max: '$openedAt' } } },
+      ]),
+    ]);
+
+    const latestOpenById = new Map();
+    const recordOpen = (rawId, rawDate) => {
+      if (!rawId || !rawDate) return;
+      const idStr = String(rawId);
+      if (!mongoose.Types.ObjectId.isValid(idStr)) return;
+      const dt = new Date(rawDate);
+      if (Number.isNaN(dt.getTime())) return;
+      const prev = latestOpenById.get(idStr);
+      if (!prev || dt > prev) {
+        latestOpenById.set(idStr, dt);
+      }
+    };
+
+    for (const row of queueOpens) recordOpen(row._id, row.latestOpenedAt);
+    for (const row of uniqueOpens) recordOpen(row._id, row.latestOpenedAt);
+
+    let updatedUsers = 0;
+    const entries = Array.from(latestOpenById.entries());
+    const BATCH_SIZE = 500;
+
+    for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+      const slice = entries.slice(i, i + BATCH_SIZE);
+      const ops = slice.map(([idStr, latestOpenedAt]) => {
+        const objectId = new mongoose.Types.ObjectId(idStr);
+        return {
+          updateMany: {
+            filter: {
+              isActive: { $ne: false },
+              $or: [{ userDetailId: objectId }, { _id: objectId }],
+            },
+            update: {
+              $max: {
+                lastActiveAt: latestOpenedAt,
+                lastEmailOpenedAt: latestOpenedAt,
+              },
+            },
+          },
+        };
+      });
+
+      if (ops.length > 0) {
+        const bulkRes = await User.bulkWrite(ops, { ordered: false });
+        updatedUsers += bulkRes?.modifiedCount || 0;
+      }
+    }
+
+    await Setting.findOneAndUpdate(
+      { key: OPEN_SYNC_SETTING_KEY },
+      { value: runStartedAt.toISOString() },
+      { upsert: true }
+    );
+
+    if (entries.length > 0) {
+      console.log(`[Scheduler] Email open active sync: ${entries.length} opener(s), ${updatedUsers} user(s) updated.`);
+    }
+
+    return {
+      processedOpeners: entries.length,
+      updatedUsers,
+      checkpoint: runStartedAt.toISOString(),
+    };
+  } catch (err) {
+    console.error('[Scheduler] Error syncing opened email active users:', err);
+    throw err;
+  } finally {
+    isOpenSyncRunning = false;
+  }
+};
+
 module.exports = {
   ALL_MAILER_TYPES,
   DEFAULT_EMAILS_PER_MINUTE,
@@ -876,4 +990,5 @@ module.exports = {
   scheduleAskShareMailers,
   processMailQueue,
   runDynamicScheduledMailers,
+  syncOpenedEmailActiveUsers,
 };

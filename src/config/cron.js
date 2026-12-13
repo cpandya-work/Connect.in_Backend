@@ -2,6 +2,7 @@ const cron = require('node-cron');
 const {
   processMailQueue,
   runDynamicScheduledMailers,
+  syncOpenedEmailActiveUsers,
 } = require('../services/scheduler.service');
 const { runDailySharePrompts } = require('../services/sharePrompt.service');
 
@@ -28,6 +29,16 @@ const initCronJobs = () => {
       await processMailQueue();
     } catch (err) {
       console.error('[Cron] Error running mail queue processor:', err);
+    }
+  });
+
+  // 2. Hourly batch process: mark every user who opened an email as active in `users`
+  // Updates User.lastActiveAt / User.lastEmailOpenedAt via $max so Broadcast active-user filters include them.
+  cron.schedule('0 * * * *', async () => {
+    try {
+      await syncOpenedEmailActiveUsers();
+    } catch (err) {
+      console.error('[Cron] Error syncing opened email active users:', err);
     }
   });
 

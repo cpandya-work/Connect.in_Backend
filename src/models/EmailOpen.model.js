@@ -32,5 +32,6 @@ const emailOpenSchema = new mongoose.Schema({
 // Ensure each userId is counted at most once per scheduled mailer type
 emailOpenSchema.index({ userId: 1, type: 1 }, { unique: true });
 emailOpenSchema.index({ type: 1 });
+emailOpenSchema.index({ openedAt: -1 });
 
 module.exports = mongoose.model('EmailOpen', emailOpenSchema);
