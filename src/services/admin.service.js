@@ -1279,6 +1279,45 @@ const getCardById = async (cardId) => {
 };
 
 /**
+ * Canonical onboarding funnel filters on UserDetail shared across Dashboard & Broadcast.
+ * Step 1: OTP Done (User doc exists)
+ * Step 2: Email Verified (VERIFIED_EMAIL_DETAIL_FILTER)
+ * Step 3: Basic Profile Done (BASIC_PROFILE_DONE_DETAIL_FILTER)
+ * Step 4: Complete Profile Done (not matching FULL_PROFILE_INCOMPLETE_DETAIL_FILTER)
+ */
+const VERIFIED_EMAIL_DETAIL_FILTER = {
+  email: { $exists: true, $nin: [null, ''] },
+  isEmailVerified: true
+};
+
+// Matches user.controller.js (getProfileProgress) and auth.service.js so Google OAuth
+// auto-populated fullName without gender/city/dateOfBirth is not misclassified as Basic Done.
+const BASIC_PROFILE_DONE_DETAIL_FILTER = {
+  $or: [
+    { lastCompletedStep: { $gte: 1 } },
+    { isProfileComplete: true },
+    {
+      fullName: { $exists: true, $nin: [null, ''] },
+      $or: [
+        { gender: { $exists: true, $nin: [null, ''] } },
+        { city: { $exists: true, $ne: null } },
+        { dateOfBirth: { $exists: true, $ne: null } }
+      ]
+    },
+    { businessName: { $exists: true, $nin: [null, ''] } }
+  ]
+};
+
+const FULL_PROFILE_INCOMPLETE_DETAIL_FILTER = {
+  $or: [
+    { profileImage: { $exists: false } },
+    { profileImage: '' },
+    { profileImage: null },
+    { isProfileComplete: false }
+  ]
+};
+
+/**
  * Helper to build an active user query filter based on recent login / app activity
  * If user registered 5 months ago but logged in recently, they are considered active.
  */
@@ -1352,69 +1391,75 @@ const getActiveAuthBanners = async (type) => {
   return await AuthBanner.find(query).lean();
 };
 
-/**
- * Get count of users with incomplete profiles based on active duration
- * @param {string|number} days - Duration in days ('all', 7, 15, 30, 45)
- */
-const getIncompleteProfileUsersCount = async (days) => {
-  let query = {};
+const buildIncompleteSmsStageDetailFilter = (stage = 'incomplete_profile') => {
+  if (stage === 'email_verified') {
+    return {
+      ...VERIFIED_EMAIL_DETAIL_FILTER,
+      $nor: BASIC_PROFILE_DONE_DETAIL_FILTER.$or
+    };
+  }
+
+  if (stage === 'basic_profile') {
+    return {
+      $and: [
+        BASIC_PROFILE_DONE_DETAIL_FILTER,
+        FULL_PROFILE_INCOMPLETE_DETAIL_FILTER
+      ]
+    };
+  }
+
+  return FULL_PROFILE_INCOMPLETE_DETAIL_FILTER;
+};
+
+const buildIncompleteSmsUserQuery = async (days, stage = 'incomplete_profile') => {
+  const query = {
+    phoneNumber: { $exists: true, $nin: ['', null] }
+  };
 
   const activeFilter = buildActiveUserTimeFilter(days);
   if (activeFilter) {
     Object.assign(query, activeFilter);
   }
 
-  // Find user detail IDs that are incomplete (no profile image or incomplete flag)
-  const incompleteDetails = await UserDetail.find({
-    $or: [
-      { profileImage: { $exists: false } },
-      { profileImage: '' },
-      { profileImage: null },
-      { isProfileComplete: false }
-    ]
-  }).select('_id');
+  const matchingDetails = await UserDetail.find(buildIncompleteSmsStageDetailFilter(stage))
+    .select('_id')
+    .lean();
 
-  const detailIds = incompleteDetails.map(d => d._id);
+  const detailIds = matchingDetails.map(d => d._id);
+  if (detailIds.length === 0) return null;
 
-  // Filter users by these details and the duration
   query.userDetailId = { $in: detailIds };
+  return query;
+};
 
+/**
+ * Get count of users with incomplete profiles based on active duration & stage
+ * @param {string|number} days - Duration in days ('all', 7, 15, 30, 45)
+ * @param {string} stage - 'email_verified' | 'basic_profile' | 'incomplete_profile'
+ */
+const getIncompleteProfileUsersCount = async (days = 'all', stage = 'incomplete_profile') => {
+  const query = await buildIncompleteSmsUserQuery(days, stage);
+  if (!query) return 0;
   return await User.countDocuments(query);
 };
 
 /**
  * Get list of users with incomplete profiles for SMS broadcast
+ * @param {string|number} days - Duration in days ('all', 7, 15, 30, 45)
+ * @param {string} stage - 'email_verified' | 'basic_profile' | 'incomplete_profile'
  */
-const getIncompleteProfileUsers = async (days) => {
-  let query = {};
+const getIncompleteProfileUsers = async (days = 'all', stage = 'incomplete_profile') => {
+  const query = await buildIncompleteSmsUserQuery(days, stage);
+  if (!query) return [];
 
-  const activeFilter = buildActiveUserTimeFilter(days);
-  if (activeFilter) {
-    Object.assign(query, activeFilter);
-  }
-
-  // Find incomplete user details
-  const incompleteDetails = await UserDetail.find({
-    $or: [
-      { profileImage: { $exists: false } },
-      { profileImage: '' },
-      { profileImage: null },
-      { isProfileComplete: false }
-    ]
-  }).select('_id fullName');
-
-  const detailIds = incompleteDetails.map(d => d._id);
-  query.userDetailId = { $in: detailIds };
-
-  // Get users with their phone numbers and populated details
   const users = await User.find(query)
-    .populate('userDetailId', 'fullName')
+    .populate('userDetailId', 'fullName businessName')
     .select('phoneNumber userDetailId')
     .lean();
 
   return users.map(user => ({
     phoneNumber: user.phoneNumber,
-    fullName: user.userDetailId?.fullName || 'User'
+    fullName: user.userDetailId?.fullName || user.userDetailId?.businessName || 'User'
   }));
 };
 
@@ -1846,30 +1891,13 @@ const getStatsTrend = async (statId) => {
   // C. BASIC PROFILE (Step 1+)
   // D. FULL PROFILE (all steps completed with image)
   if (statId === 'complete-profiles') {
-    const incompleteDetails = await UserDetail.find({
-      $or: [
-        { profileImage: { $exists: false } },
-        { profileImage: '' },
-        { profileImage: null },
-        { isProfileComplete: false }
-      ]
-    }).select('_id').lean();
+    const [incompleteDetails, verifiedDetails, basicDetails] = await Promise.all([
+      UserDetail.find(FULL_PROFILE_INCOMPLETE_DETAIL_FILTER).select('_id').lean(),
+      UserDetail.find(VERIFIED_EMAIL_DETAIL_FILTER).select('_id').lean(),
+      UserDetail.find(BASIC_PROFILE_DONE_DETAIL_FILTER).select('_id').lean()
+    ]);
     const incompleteIds = incompleteDetails.map(d => d._id);
-
-    const verifiedDetails = await UserDetail.find({
-      email: { $exists: true, $ne: null, $ne: '' },
-      isEmailVerified: true
-    }).select('_id').lean();
     const verifiedIds = verifiedDetails.map(d => d._id);
-
-    const basicDetails = await UserDetail.find({
-      $or: [
-        { lastCompletedStep: { $gte: 1 } },
-        { isProfileComplete: true },
-        { fullName: { $exists: true, $nin: [null, ''] } },
-        { businessName: { $exists: true, $nin: [null, ''] } }
-      ]
-    }).select('_id').lean();
     const basicIds = basicDetails.map(d => d._id);
 
     const results = await Promise.all(
@@ -2508,55 +2536,29 @@ const getCompletedProfileUsers = async (days) => {
 };
 
 const buildIncompleteEmailStageDetailFilter = (stage = 'incomplete_profile') => {
-  const baseEmailFilter = {
-    email: { $exists: true, $ne: null, $ne: '' },
-    isEmailVerified: true
-  };
-
   if (stage === 'email_verified') {
-    // Verified email only — has not completed basic profile yet
+    // Step 2 Done / Just Done Email Verification — verified email, Basic Profile (Step 3) not yet completed
     return {
-      ...baseEmailFilter,
-      isProfileComplete: { $ne: true },
-      $and: [
-        { $or: [{ lastCompletedStep: { $exists: false } }, { lastCompletedStep: null }, { lastCompletedStep: { $lt: 1 } }] },
-        { $or: [{ fullName: { $exists: false } }, { fullName: null }, { fullName: '' }] },
-        { $or: [{ businessName: { $exists: false } }, { businessName: null }, { businessName: '' }] }
-      ]
+      ...VERIFIED_EMAIL_DETAIL_FILTER,
+      $nor: BASIC_PROFILE_DONE_DETAIL_FILTER.$or
     };
   }
 
   if (stage === 'basic_profile') {
-    // Verified email + completed basic profile, full profile still incomplete
+    // Step 3 Done / Just Done Basic Profile — verified email + Basic Profile done, Full Profile (Step 4) incomplete
     return {
-      ...baseEmailFilter,
-      $or: [
-        { lastCompletedStep: { $gte: 1 } },
-        { fullName: { $exists: true, $nin: [null, ''] } },
-        { businessName: { $exists: true, $nin: [null, ''] } }
-      ],
+      ...VERIFIED_EMAIL_DETAIL_FILTER,
       $and: [
-        {
-          $or: [
-            { profileImage: { $exists: false } },
-            { profileImage: '' },
-            { profileImage: null },
-            { isProfileComplete: false }
-          ]
-        }
+        BASIC_PROFILE_DONE_DETAIL_FILTER,
+        FULL_PROFILE_INCOMPLETE_DETAIL_FILTER
       ]
     };
   }
 
-  // 'incomplete_profile' — all incomplete profiles with verified email
+  // 'incomplete_profile' — all incomplete full profiles with verified email
   return {
-    ...baseEmailFilter,
-    $or: [
-      { profileImage: { $exists: false } },
-      { profileImage: '' },
-      { profileImage: null },
-      { isProfileComplete: false }
-    ]
+    ...VERIFIED_EMAIL_DETAIL_FILTER,
+    ...FULL_PROFILE_INCOMPLETE_DETAIL_FILTER
   };
 };
 
@@ -2799,12 +2801,11 @@ async function unverifyBouncedEmails(emails = []) {
  * @param {Object} options { days, date }
  * @returns {Promise<Array<string>>} Array of unique mobile numbers
  */
-async function getStageIncompleteUserMobiles(stage, { days = 'all', date = null } = {}) {
-  let query = {
-    phoneNumber: { $exists: true, $ne: null, $nin: ['', null] }
+const buildStageUserScopeQuery = (days = 'all', date = null) => {
+  const query = {
+    phoneNumber: { $exists: true, $nin: ['', null] }
   };
 
-  // Date filtering
   if (date) {
     const startDate = new Date(date);
     startDate.setHours(0, 0, 0, 0);
@@ -2820,12 +2821,23 @@ async function getStageIncompleteUserMobiles(stage, { days = 'all', date = null 
     }
   }
 
-  if (stage === 'email') {
-    // Stage 1: Users who have NOT completed email sign-in / verification
-    const verifiedDetails = await UserDetail.find({
-      email: { $exists: true, $ne: null, $ne: '' },
-      isEmailVerified: true
-    }).select('_id').lean();
+  return query;
+};
+
+/**
+ * Get mobile numbers and names for users at each registration funnel stage.
+ * @param {string} stage - 'otp' | 'email' | 'email_verified' | 'basic' | 'full'
+ * @param {object} options - { days: 'all' | '7' | ..., date: 'YYYY-MM-DD' }
+ * @returns {Promise<Array<{mobile: string, name: string}>>} Array of unique mobile records
+ */
+async function getStageIncompleteUserMobiles(stage, { days = 'all', date = null } = {}) {
+  const query = buildStageUserScopeQuery(days, date);
+
+  if (stage === 'otp') {
+    // Step 1: All users who completed OTP signup
+  } else if (stage === 'email') {
+    // Step 2 (Incomplete): Users who have NOT completed email verification
+    const verifiedDetails = await UserDetail.find(VERIFIED_EMAIL_DETAIL_FILTER).select('_id').lean();
     const verifiedIds = verifiedDetails.map(d => d._id);
 
     query.$or = [
@@ -2833,16 +2845,15 @@ async function getStageIncompleteUserMobiles(stage, { days = 'all', date = null 
       { userDetailId: null },
       { userDetailId: { $nin: verifiedIds } }
     ];
+  } else if (stage === 'email_verified') {
+    // Just Done Email Verification: Verified email users who have NOT completed Basic Profile (Step 3)
+    const emailVerifiedDetails = await UserDetail.find(
+      buildIncompleteEmailStageDetailFilter('email_verified')
+    ).select('_id').lean();
+    query.userDetailId = { $in: emailVerifiedDetails.map(d => d._id) };
   } else if (stage === 'basic') {
-    // Stage 2: Users who have NOT completed basic profile
-    const basicDetails = await UserDetail.find({
-      $or: [
-        { lastCompletedStep: { $gte: 1 } },
-        { isProfileComplete: true },
-        { fullName: { $exists: true, $nin: [null, ''] } },
-        { businessName: { $exists: true, $nin: [null, ''] } }
-      ]
-    }).select('_id').lean();
+    // Step 3 (Incomplete): Users who have NOT completed Basic Profile
+    const basicDetails = await UserDetail.find(BASIC_PROFILE_DONE_DETAIL_FILTER).select('_id').lean();
     const basicIds = basicDetails.map(d => d._id);
 
     query.$or = [
@@ -2851,15 +2862,8 @@ async function getStageIncompleteUserMobiles(stage, { days = 'all', date = null 
       { userDetailId: { $nin: basicIds } }
     ];
   } else if (stage === 'full') {
-    // Stage 3: Users who have NOT completed full profile
-    const incompleteDetails = await UserDetail.find({
-      $or: [
-        { profileImage: { $exists: false } },
-        { profileImage: '' },
-        { profileImage: null },
-        { isProfileComplete: false }
-      ]
-    }).select('_id').lean();
+    // Step 4 (Incomplete): Users who have NOT completed Full Profile
+    const incompleteDetails = await UserDetail.find(FULL_PROFILE_INCOMPLETE_DETAIL_FILTER).select('_id').lean();
     const incompleteIds = incompleteDetails.map(d => d._id);
 
     query.$or = [
@@ -2890,53 +2894,27 @@ async function getStageIncompleteUserMobiles(stage, { days = 'all', date = null 
 }
 
 /**
- * Get count of unique mobile records for incomplete profile stages.
- * Exactly matches the count of records that each stage CSV export will contain.
+ * Get count of unique mobile records for each funnel stage + exact Broadcast email_verified parity count.
  * @param {string|number} days - 'all' or number of days (e.g. 7)
- * @returns {Promise<Object>} { email: number, basic: number, full: number }
+ * @returns {Promise<Object>} { otp, email, emailVerified, basic, full }
  */
 async function getStageIncompleteCounts(days = 'all') {
-  let query = {
-    phoneNumber: { $exists: true, $ne: null, $nin: ['', null] }
-  };
+  const query = buildStageUserScopeQuery(days);
 
-  if (days && days !== 'all') {
-    const daysNum = parseInt(days, 10);
-    if (!isNaN(daysNum)) {
-      const dateFilter = new Date();
-      dateFilter.setDate(dateFilter.getDate() - daysNum);
-      query.createdAt = { $gte: dateFilter };
-    }
-  }
-
-  const [verifiedDetails, basicDetails, incompleteDetails] = await Promise.all([
-    UserDetail.find({
-      email: { $exists: true, $ne: null, $ne: '' },
-      isEmailVerified: true
-    }).select('_id').lean(),
-    UserDetail.find({
-      $or: [
-        { lastCompletedStep: { $gte: 1 } },
-        { isProfileComplete: true },
-        { fullName: { $exists: true, $nin: [null, ''] } },
-        { businessName: { $exists: true, $nin: [null, ''] } }
-      ]
-    }).select('_id').lean(),
-    UserDetail.find({
-      $or: [
-        { profileImage: { $exists: false } },
-        { profileImage: '' },
-        { profileImage: null },
-        { isProfileComplete: false }
-      ]
-    }).select('_id').lean()
+  const [verifiedDetails, emailVerifiedOnlyDetails, basicDetails, incompleteDetails] = await Promise.all([
+    UserDetail.find(VERIFIED_EMAIL_DETAIL_FILTER).select('_id').lean(),
+    UserDetail.find(buildIncompleteEmailStageDetailFilter('email_verified')).select('_id').lean(),
+    UserDetail.find(BASIC_PROFILE_DONE_DETAIL_FILTER).select('_id').lean(),
+    UserDetail.find(FULL_PROFILE_INCOMPLETE_DETAIL_FILTER).select('_id').lean()
   ]);
 
   const verifiedIds = verifiedDetails.map(d => d._id);
+  const emailVerifiedOnlyIds = emailVerifiedOnlyDetails.map(d => d._id);
   const basicIds = basicDetails.map(d => d._id);
   const incompleteIds = incompleteDetails.map(d => d._id);
 
-  const [emailUsers, basicUsers, fullUsers] = await Promise.all([
+  const [otpUsers, emailUsers, emailVerifiedUsers, basicUsers, fullUsers] = await Promise.all([
+    User.find(query).select('phoneNumber').lean(),
     User.find({
       ...query,
       $or: [
@@ -2945,6 +2923,12 @@ async function getStageIncompleteCounts(days = 'all') {
         { userDetailId: { $nin: verifiedIds } }
       ]
     }).select('phoneNumber').lean(),
+    days === 'all'
+      ? getIncompleteProfileEmailUsers('email_verified', 'all')
+      : User.find({
+          ...query,
+          userDetailId: { $in: emailVerifiedOnlyIds }
+        }).populate('userDetailId', 'email').select('userDetailId').lean(),
     User.find({
       ...query,
       $or: [
@@ -2963,7 +2947,7 @@ async function getStageIncompleteCounts(days = 'all') {
     }).select('phoneNumber').lean()
   ]);
 
-  const countUnique = (users) => {
+  const countUniquePhones = (users) => {
     const seen = new Set();
     for (const u of users) {
       const phone = String(u.phoneNumber || '').trim();
@@ -2972,10 +2956,24 @@ async function getStageIncompleteCounts(days = 'all') {
     return seen.size;
   };
 
+  let emailVerifiedCount;
+  if (days === 'all') {
+    emailVerifiedCount = emailVerifiedUsers.length;
+  } else {
+    const seenEmails = new Set();
+    for (const u of emailVerifiedUsers) {
+      const em = String(u.userDetailId?.email || '').trim().toLowerCase();
+      if (em) seenEmails.add(em);
+    }
+    emailVerifiedCount = seenEmails.size;
+  }
+
   return {
-    email: countUnique(emailUsers),
-    basic: countUnique(basicUsers),
-    full: countUnique(fullUsers)
+    otp: countUniquePhones(otpUsers),
+    email: countUniquePhones(emailUsers),
+    emailVerified: emailVerifiedCount,
+    basic: countUniquePhones(basicUsers),
+    full: countUniquePhones(fullUsers)
   };
 }
 

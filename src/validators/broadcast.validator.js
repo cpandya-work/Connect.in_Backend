@@ -47,7 +47,9 @@ const testScheduledMailerSchema = Joi.object({
   email: Joi.string().email().required().messages({
     'any.required': 'Email is required',
     'string.email': 'Invalid email address'
-  })
+  }),
+  subject: Joi.string().allow('', null).optional(),
+  body: Joi.string().allow('', null).optional()
 });
 
 module.exports = { 

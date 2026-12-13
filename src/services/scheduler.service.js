@@ -5,6 +5,10 @@ const Card = require('../models/Card.model');
 const Post = require('../models/Post.model');
 const MailQueue = require('../models/MailQueue.model');
 const Setting = require('../models/Setting.model');
+const Industry = require('../models/Industry.model');
+const Company = require('../models/Company.model');
+const Position = require('../models/Position.model');
+const City = require('../models/City.model');
 const {
   sendEmail,
   isScheduledMailerType,
@@ -118,7 +122,7 @@ const getMailerSetting = async (type) => {
         daysOfWeek: [0, 1, 2, 3, 4, 5, 6], // Every day
         sendTime: '12:00',
         specificDate: null,
-        subject: '{offerName} 🎁',
+        subject: 'Offer of the Day! 🎁',
         body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Offer of the Day! 🎁</h2>
 <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
   Hi <strong>{name}</strong>,<br/>
@@ -254,6 +258,71 @@ const scheduleIncompleteProfiles = async () => {
   }
 };
 
+const isHexObjectId = (val) => typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
+
+const resolveMasterFieldName = (rawVal, lookupMap) => {
+  if (!rawVal) return '';
+  if (typeof rawVal === 'object' && rawVal.name) return String(rawVal.name).trim();
+  const str = String(rawVal).trim();
+  if (!str) return '';
+  if (lookupMap && lookupMap.has(str)) return lookupMap.get(str);
+  return isHexObjectId(str) ? '' : str;
+};
+
+async function loadSnapshotReferenceMaps(rawMatches = null) {
+  let industries, companies, positions, cities;
+  if (Array.isArray(rawMatches)) {
+    const indIds = new Set();
+    const compIds = new Set();
+    const posIds = new Set();
+    const cityIds = new Set();
+    for (const m of rawMatches) {
+      if (m?.industry && isHexObjectId(String(m.industry))) indIds.add(String(m.industry));
+      if (m?.company && isHexObjectId(String(m.company))) compIds.add(String(m.company));
+      if (m?.position && isHexObjectId(String(m.position))) posIds.add(String(m.position));
+      if (m?.city && typeof m.city !== 'object' && isHexObjectId(String(m.city))) cityIds.add(String(m.city));
+    }
+    [industries, companies, positions, cities] = await Promise.all([
+      indIds.size > 0 ? Industry.find({ _id: { $in: Array.from(indIds) } }).select('_id name').lean() : [],
+      compIds.size > 0 ? Company.find({ _id: { $in: Array.from(compIds) } }).select('_id name').lean() : [],
+      posIds.size > 0 ? Position.find({ _id: { $in: Array.from(posIds) } }).select('_id name').lean() : [],
+      cityIds.size > 0 ? City.find({ _id: { $in: Array.from(cityIds) } }).select('_id name').lean() : [],
+    ]);
+  } else {
+    [industries, companies, positions, cities] = await Promise.all([
+      Industry.find({}).select('_id name').lean(),
+      Company.find({}).select('_id name').lean(),
+      Position.find({}).select('_id name').lean(),
+      City.find({}).select('_id name').lean(),
+    ]);
+  }
+
+  return {
+    industryMap: new Map(industries.map(i => [String(i._id), i.name])),
+    companyMap: new Map(companies.map(c => [String(c._id), c.name])),
+    positionMap: new Map(positions.map(p => [String(p._id), p.name])),
+    cityMap: new Map(cities.map(c => [String(c._id), c.name])),
+  };
+}
+
+/**
+ * Resolve raw UserDetail match documents so position, company, industry, and city
+ * render as human-readable names rather than MongoDB ObjectIds.
+ */
+async function resolveSnapshotMatchDetails(rawMatches = [], lookupMaps = null) {
+  if (!Array.isArray(rawMatches) || rawMatches.length === 0) return [];
+  const maps = lookupMaps || await loadSnapshotReferenceMaps(rawMatches);
+
+  return rawMatches.map((m) => ({
+    ...m,
+    fullName: (m.isBusinessProfile ? (m.businessName || m.fullName) : (m.fullName || m.businessName)) || 'Member',
+    position: resolveMasterFieldName(m.position, maps.positionMap),
+    company: resolveMasterFieldName(m.company, maps.companyMap),
+    industry: resolveMasterFieldName(m.industry, maps.industryMap),
+    cityName: resolveMasterFieldName(m.city, maps.cityMap),
+  }));
+}
+
 /**
  * 2. Same City & Same Industry Snapshot Mailer Generator
  * Runs weekly. Finds active users with completed profile (has city & industry),
@@ -268,7 +337,7 @@ const scheduleCityIndustrySnapshots = async () => {
       console.log('[Scheduler] City & Industry Snapshot mailers are disabled in settings. Skipping.');
       return { scheduled: 0 };
     }
-    const customSubject = setting.subject || 'Weekly Network Snapshot: New Matches in your City & Industry 🌐';
+    const customSubjectTemplate = setting.subject || 'Weekly Network Snapshot: New Matches in your City & Industry 🌐';
     const customBody = setting.body;
 
     // Fetch active users with completed city/industry fields & valid verified email
@@ -285,6 +354,7 @@ const scheduleCityIndustrySnapshots = async () => {
     console.log(`[Scheduler] Found ${total} target users for Snapshot mailer.`);
     if (total === 0) return { scheduled: 0 };
 
+    const lookupMaps = await loadSnapshotReferenceMaps();
     const chunkSize = Math.ceil(total / 7);
     let queuedCount = 0;
 
@@ -298,15 +368,23 @@ const scheduleCityIndustrySnapshots = async () => {
 
       for (const user of chunk) {
         // Find last 50 users registered in the same city and same industry
-        const matches = await UserDetail.find({
+        const rawMatches = await UserDetail.find({
           city: user.city,
           industry: user.industry,
           _id: { $ne: user._id }
         })
           .sort({ _id: -1 })
           .limit(50)
-          .select('fullName position company')
+          .select('fullName businessName isBusinessProfile position company industry city')
           .lean();
+
+        const matches = await resolveSnapshotMatchDetails(rawMatches, lookupMaps);
+        const userIndustryName = resolveMasterFieldName(user.industry, lookupMaps.industryMap);
+        const userCityName = resolveMasterFieldName(user.city, lookupMaps.cityMap);
+        const resolvedSubject = customSubjectTemplate
+          .replace(/{name}/g, user.fullName || 'Member')
+          .replace(/{industry}/g, userIndustryName)
+          .replace(/{city}/g, userCityName);
 
         // Only generate email queue if matches exist to provide a meaningful network value
         if (matches && matches.length > 0) {
@@ -314,10 +392,16 @@ const scheduleCityIndustrySnapshots = async () => {
             userId: user._id,
             recipient: user.email,
             recipientName: user.fullName || 'User',
-            subject: customSubject,
+            subject: resolvedSubject,
             type: 'CITY_INDUSTRY_SNAPSHOT',
             scheduledFor,
-            renderHtml: (trackingUrl) => renderCityIndustrySnapshotEmailHtml(user.fullName || 'User', matches, customBody, trackingUrl)
+            renderHtml: (trackingUrl) => renderCityIndustrySnapshotEmailHtml(
+              user.fullName || 'User',
+              matches,
+              customBody,
+              trackingUrl,
+              { industryName: userIndustryName, cityName: userCityName }
+            )
           }));
         }
       }
@@ -334,6 +418,19 @@ const scheduleCityIndustrySnapshots = async () => {
     console.error('[Scheduler] Error scheduling network snapshots:', err);
     throw err;
   }
+};
+
+/**
+ * Resolve Offer of the Day email subject placeholders safely.
+ * Keeps user name placeholders ({name}, {fullName}) distinct from {offerName}
+ * so offer.name is never injected into {name}.
+ */
+const resolveScheduledOfferSubject = (template, { recipientName = 'Member', offerName = '' } = {}) => {
+  const base = (template && String(template).trim()) ? String(template).trim() : 'Offer of the Day! 🎁';
+  return base
+    .replace(/{offerName}/g, offerName || '')
+    .replace(/{fullName}/g, recipientName || 'Member')
+    .replace(/{name}/g, recipientName || 'Member');
 };
 
 /**
@@ -396,15 +493,17 @@ const scheduleOfferOfTheDay = async () => {
       const scheduledFor = new Date();
       scheduledFor.setHours(10 + hour, 0, 0, 0);
 
-      const customSubjectTemplate = offer.customSubject || setting.subject || '{offerName} 🎁';
-      const customSubject = customSubjectTemplate.replace(/{offerName}/g, offer.name).replace(/{name}/g, offer.name);
+      const customSubjectTemplate = setting.subject || offer.customSubject || 'Offer of the Day! 🎁';
       const customBody = setting.body;
 
       const bulkOps = chunk.map(user => buildQueuedMailItem({
         userId: user._id,
         recipient: user.email,
         recipientName: user.fullName || 'User',
-        subject: customSubject,
+        subject: resolveScheduledOfferSubject(customSubjectTemplate, {
+          recipientName: user.fullName || 'Member',
+          offerName: offer.name
+        }),
         type: 'OFFER_OF_THE_DAY',
         scheduledFor,
         renderHtml: (trackingUrl) => renderOfferOfTheDayEmailHtml(user.fullName || 'User', offer, customBody, trackingUrl)
@@ -768,6 +867,8 @@ module.exports = {
   ALL_MAILER_TYPES,
   DEFAULT_EMAILS_PER_MINUTE,
   normalizeEmailsPerMinute,
+  resolveScheduledOfferSubject,
+  resolveSnapshotMatchDetails,
   getMailerSetting,
   scheduleIncompleteProfiles,
   scheduleCityIndustrySnapshots,

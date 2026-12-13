@@ -1279,23 +1279,27 @@ const sendBroadcastNotificationCtrl = asyncHandler(async (req, res) => {
   success(res, result, 'Broadcast notification sent successfully');
 });
 
+const VALID_INCOMPLETE_SMS_STAGES = ['email_verified', 'basic_profile', 'incomplete_profile'];
+
 /**
  * Get count of users with incomplete profiles
- * Query: days (7, 15, 30, 45, all)
+ * Query: days (7, 15, 30, 45, all), stage (email_verified, basic_profile, incomplete_profile)
  */
 const getIncompleteProfileCountCtrl = asyncHandler(async (req, res) => {
-  const { days = 'all' } = req.query;
-  const count = await getIncompleteProfileUsersCount(days);
+  const { days = 'all', stage = 'incomplete_profile' } = req.query;
+  const resolvedStage = VALID_INCOMPLETE_SMS_STAGES.includes(stage) ? stage : 'incomplete_profile';
+  const count = await getIncompleteProfileUsersCount(days, resolvedStage);
   success(res, { count }, 'Incomplete profile count retrieved');
 });
 
 /**
  * Download CSV of users with incomplete profiles
- * Query: days (7, 15, 30, 45, all)
+ * Query: days (7, 15, 30, 45, all), stage (email_verified, basic_profile, incomplete_profile)
  */
 const downloadIncompleteProfilesCSVCtrl = asyncHandler(async (req, res) => {
-  const { days = 'all' } = req.query;
-  const users = await getIncompleteProfileUsers(days);
+  const { days = 'all', stage = 'incomplete_profile' } = req.query;
+  const resolvedStage = VALID_INCOMPLETE_SMS_STAGES.includes(stage) ? stage : 'incomplete_profile';
+  const users = await getIncompleteProfileUsers(days, resolvedStage);
 
   const csvRows = ['mobile,name'];
   for (const user of users) {
@@ -1344,14 +1348,16 @@ const downloadCompletedProfilesCSVCtrl = asyncHandler(async (req, res) => {
 });
 
 /**
- * Download CSV containing ONLY mobile numbers of users who have not completed a specific registration stage.
+ * Download CSV containing mobile numbers and names for a registration funnel stage.
  * Stages:
- *  - 'email': Users who have NOT completed email sign-in / verification
- *  - 'basic': Users who have NOT completed basic profile
- *  - 'full': Users who have NOT completed full profile
+ *  - 'otp': Step 1 - All users who completed OTP signup
+ *  - 'email': Step 2 - Users who have NOT completed email verification
+ *  - 'email_verified': Just Done Email Verification (verified email, pending Basic Profile)
+ *  - 'basic': Step 3 - Users who have NOT completed basic profile
+ *  - 'full': Step 4 - Users who have NOT completed full profile
  *
  * Query params:
- *  - stage: 'email' | 'basic' | 'full' (required)
+ *  - stage: 'otp' | 'email' | 'email_verified' | 'basic' | 'full' (required)
  *  - days: 'all' | '7' | '15' | '30' | '45' (optional)
  *  - date: YYYY-MM-DD (optional)
  *  - passcode: Security passcode ('8282')
@@ -1365,8 +1371,8 @@ const downloadStageIncompleteProfilesCSVCtrl = asyncHandler(async (req, res) => 
     return res.status(403).json({ success: false, message: 'Invalid security passcode! Please enter the correct passcode.' });
   }
 
-  if (!stage || !['email', 'basic', 'full'].includes(stage)) {
-    return res.status(400).json({ success: false, message: "Valid stage is required ('email', 'basic', or 'full')" });
+  if (!stage || !['otp', 'email', 'email_verified', 'basic', 'full'].includes(stage)) {
+    return res.status(400).json({ success: false, message: "Valid stage is required ('otp', 'email', 'email_verified', 'basic', or 'full')" });
   }
 
   const records = await getStageIncompleteUserMobiles(stage, { days, date });
@@ -1382,7 +1388,12 @@ const downloadStageIncompleteProfilesCSVCtrl = asyncHandler(async (req, res) => 
   const csvContent = csvRows.join('\n');
 
   const labelSuffix = date ? date : (days === 'all' ? 'all_time' : `${days}_days`);
-  const filename = `incomplete_${stage}_stage_${labelSuffix}.csv`;
+  const filename =
+    stage === 'otp'
+      ? `otp_done_${labelSuffix}.csv`
+      : stage === 'email_verified'
+        ? `email_verified_pending_basic_${labelSuffix}.csv`
+        : `incomplete_${stage}_stage_${labelSuffix}.csv`;
 
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -1391,12 +1402,13 @@ const downloadStageIncompleteProfilesCSVCtrl = asyncHandler(async (req, res) => 
 
 /**
  * Send SMS to users with incomplete profiles
- * Body: { days, message }
+ * Body: { days, stage }
  */
 const sendIncompleteProfileSmsCtrl = asyncHandler(async (req, res) => {
-  const { days = 'all' } = req.body;
+  const { days = 'all', stage = 'incomplete_profile' } = req.body;
+  const resolvedStage = VALID_INCOMPLETE_SMS_STAGES.includes(stage) ? stage : 'incomplete_profile';
 
-  const users = await getIncompleteProfileUsers(days);
+  const users = await getIncompleteProfileUsers(days, resolvedStage);
 
   if (users.length === 0) {
     return res.status(200).json({ success: true, message: 'No users found matching the criteria' });
@@ -1758,7 +1770,11 @@ const getPendingPostsCtrl = asyncHandler(async (req, res) => {
   const posts = await Post.find({ isApproved: false })
     .populate({
       path: 'userId',
-      populate: { path: 'userDetailId', select: 'fullName profileImage isBusinessProfile businessName businessLogo' },
+      populate: {
+        path: 'userDetailId',
+        select: 'fullName profileImage isBusinessProfile businessName businessLogo city',
+        populate: { path: 'city', select: 'name' }
+      },
       select: 'userDetailId'
     })
     .populate('authorCity')
@@ -1935,14 +1951,23 @@ const getAllPostsCtrl = asyncHandler(async (req, res) => {
 
   const query = { isApproved: true };
   if (search) {
-    query.content = { $regex: search, $options: 'i' };
+    const searchRegex = { $regex: search, $options: 'i' };
+    query.$or = [
+      { content: searchRegex },
+      { question: searchRegex },
+      { title: searchRegex }
+    ];
   }
 
   const [posts, total] = await Promise.all([
     Post.find(query)
       .populate({
         path: 'userId',
-        populate: { path: 'userDetailId', select: 'fullName profileImage isBusinessProfile businessName businessLogo' },
+        populate: {
+          path: 'userDetailId',
+          select: 'fullName profileImage isBusinessProfile businessName businessLogo city',
+          populate: { path: 'city', select: 'name' }
+        },
         select: 'userDetailId',
       })
       .populate('authorCity')
@@ -2387,7 +2412,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     });
   }
 
-  const { type, email } = req.body;
+  const { type, email, subject: reqSubject, body: reqBody } = req.body;
 
   // Check if this recipient email belongs to a registered user and verify their email preference
   const normalizedEmail = email.trim().toLowerCase();
@@ -2444,11 +2469,17 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
   const defaultSubjects = {
     INCOMPLETE_PROFILE: 'Action Required: Complete your Connect India profile! 🚀',
     CITY_INDUSTRY_SNAPSHOT: 'Weekly Network Snapshot: New Matches in your City & Industry 🌐',
-    OFFER_OF_THE_DAY: '{offerName} 🎁',
+    OFFER_OF_THE_DAY: 'Offer of the Day! 🎁',
     ASK_SHARE: 'Weekly Ask & Share Updates: Trending in your Network 💬'
   };
-  const configuredSubject = (mailerSetting && mailerSetting.value && mailerSetting.value[type]?.subject) || defaultSubjects[type];
-  const configuredBody = mailerSetting && mailerSetting.value && mailerSetting.value[type]?.body;
+  const savedSubject = mailerSetting && mailerSetting.value && mailerSetting.value[type]?.subject;
+  const savedBody = mailerSetting && mailerSetting.value && mailerSetting.value[type]?.body;
+  const configuredSubject = (reqSubject !== undefined && reqSubject !== null && String(reqSubject).trim())
+    ? String(reqSubject).trim()
+    : (savedSubject || defaultSubjects[type]);
+  const configuredBody = (reqBody !== undefined && reqBody !== null && String(reqBody).trim())
+    ? String(reqBody)
+    : savedBody;
 
   const recipientName = recipientUserDetail?.fullName || 'Member';
   const trackingPixelUrl = recipientUserDetail?._id
@@ -2459,7 +2490,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     subject = configuredSubject;
     html = renderIncompleteProfileEmailHtml(recipientName, configuredBody, trackingPixelUrl);
   } else if (type === 'CITY_INDUSTRY_SNAPSHOT') {
-    subject = configuredSubject;
+    const { resolveSnapshotMatchDetails } = require('../services/scheduler.service');
     const { cityIds, cityName } = await resolveTestMailerCity(recipientUserDetail);
     if (cityIds.length === 0) {
       return res.status(400).json({
@@ -2467,22 +2498,34 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
         message: `No registered city found for test user ${TEST_MAILER_REFERENCE_MOBILE} or recipient ${email}.`
       });
     }
-    const matches = await UserDetail.find({
+    const rawMatches = await UserDetail.find({
       city: { $in: cityIds },
       fullName: { $exists: true, $ne: '' }
     })
       .sort({ _id: -1 })
       .limit(5)
-      .select('fullName position company')
+      .select('fullName businessName isBusinessProfile position company industry city')
+      .populate('city', 'name')
       .lean();
 
-    if (matches.length === 0) {
+    if (rawMatches.length === 0) {
       return res.status(400).json({
         success: false,
         message: `No members found in ${cityName} (city of ${TEST_MAILER_REFERENCE_MOBILE}) to preview in test mail.`
       });
     }
-    html = renderCityIndustrySnapshotEmailHtml(recipientName, matches, configuredBody, trackingPixelUrl);
+    const matches = await resolveSnapshotMatchDetails(rawMatches);
+    const resolvedIndustry = recipientUserDetail?.industry
+      ? (await resolveSnapshotMatchDetails([{ industry: recipientUserDetail.industry }]))[0]?.industry
+      : (matches[0]?.industry || '');
+    subject = (configuredSubject || '')
+      .replace(/{name}/g, recipientName)
+      .replace(/{industry}/g, resolvedIndustry || '')
+      .replace(/{city}/g, cityName || '');
+    html = renderCityIndustrySnapshotEmailHtml(recipientName, matches, configuredBody, trackingPixelUrl, {
+      industryName: resolvedIndustry,
+      cityName
+    });
   } else if (type === 'ASK_SHARE') {
     subject = configuredSubject;
     const { cityIds, cityName } = await resolveTestMailerCity(recipientUserDetail);
@@ -2530,9 +2573,12 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
         logo_image: ''
       };
     }
-    const subjectTemplate = offer.customSubject || configuredSubject;
-    const resolvedSubject = subjectTemplate.replace(/{offerName}/g, offer.name).replace(/{name}/g, offer.name);
-    subject = resolvedSubject;
+    const { resolveScheduledOfferSubject } = require('../services/scheduler.service');
+    const subjectTemplate = configuredSubject || offer.customSubject || 'Offer of the Day! 🎁';
+    subject = resolveScheduledOfferSubject(subjectTemplate, {
+      recipientName,
+      offerName: offer.name
+    });
     html = renderOfferOfTheDayEmailHtml(recipientName, offer, configuredBody, trackingPixelUrl);
   } else {
     return res.status(400).json({ success: false, message: 'Invalid mailer type' });
@@ -2654,7 +2700,7 @@ const getScheduledMailersSettingsCtrl = asyncHandler(async (req, res) => {
     },
     OFFER_OF_THE_DAY: {
       isEnabled: true,
-      subject: '{offerName} 🎁',
+      subject: 'Offer of the Day! 🎁',
       body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Offer of the Day! 🎁</h2>
 <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
   Hi <strong>{name}</strong>,<br/>

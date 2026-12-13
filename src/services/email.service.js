@@ -688,21 +688,30 @@ const sendIncompleteProfileStageEmails = async (recipients, stage = 'incomplete_
 const renderIncompleteProfileEmailHtml = (fullName, customBodyTemplate, trackingPixelUrl = '') =>
   renderIncompleteProfileStageEmailHtml('incomplete_profile', fullName, customBodyTemplate, trackingPixelUrl);
 
-const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTemplate, trackingPixelUrl = '') => {
+const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTemplate, trackingPixelUrl = '', context = {}) => {
+  const industryLabel = context?.industryName || matches?.[0]?.industry || '';
+  const cityLabel = context?.cityName || matches?.[0]?.cityName || '';
+
   let matchesHtml = '';
   if (matches && matches.length > 0) {
     matchesHtml = `
       <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 20px; border-collapse: collapse;">
-        ${matches.map(match => `
+        ${matches.map(match => {
+          const roleLine = [
+            match.position || '',
+            match.company ? `at ${match.company}` : ''
+          ].filter(Boolean).join(' ');
+          const metaLine = [match.industry || '', match.cityName || ''].filter(Boolean).join(' • ');
+          return `
           <tr style="border-bottom: 1px solid #e9ecef;">
             <td style="padding: 12px 0; vertical-align: middle;">
               <div style="font-weight: 600; color: #081332; font-size: 15px;">${match.fullName}</div>
-              <div style="color: #6b7280; font-size: 13px;">
-                ${match.position ? match.position : ''} ${match.company ? `at ${match.company}` : ''}
-              </div>
+              ${roleLine ? `<div style="color: #4b5563; font-size: 13px; margin-top: 2px;">${roleLine}</div>` : ''}
+              ${metaLine ? `<div style="color: #6b7280; font-size: 12px; margin-top: 2px;">${metaLine}</div>` : ''}
             </td>
           </tr>
-        `).join('')}
+        `;
+        }).join('')}
       </table>
     `;
   } else {
@@ -717,6 +726,8 @@ const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTempla
     const resolvedBody = customBodyTemplate
       .replace(/{name}/g, fullName)
       .replace(/{fullName}/g, fullName)
+      .replace(/{industry}/g, industryLabel)
+      .replace(/{city}/g, cityLabel)
       .replace(/{matches}/g, matchesHtml);
     return baseTemplate(`
       ${resolvedBody}
