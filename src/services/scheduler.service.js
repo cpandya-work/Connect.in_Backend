@@ -24,6 +24,46 @@ const {
 
 const ALL_MAILER_TYPES = ['INCOMPLETE_PROFILE', 'CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
 const DEFAULT_EMAILS_PER_MINUTE = 200;
+const DAYTIME_SEND_START_HOUR_IST = 8; // 8:00 AM IST inclusive
+const DAYTIME_SEND_END_HOUR_IST = 23;  // 11:00 PM IST exclusive (08:00 - 22:59 IST)
+
+function getIstClockParts(date = new Date()) {
+  const istParts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const istMap = {};
+  for (const p of istParts) {
+    if (p.type !== 'literal') istMap[p.type] = p.value;
+  }
+  const weekdayLookup = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const hourStr = istMap.hour === '24' ? '00' : istMap.hour;
+  const minuteStr = istMap.minute;
+  return {
+    dateStr: `${istMap.year}-${istMap.month}-${istMap.day}`,
+    currentDay: weekdayLookup[istMap.weekday] ?? date.getDay(),
+    hourStr,
+    minuteStr,
+    hourNum: parseInt(hourStr, 10),
+    timeStr: `${hourStr}:${minuteStr}`,
+  };
+}
+
+/**
+ * Scheduled mailers and broadcast notifications are permitted only during
+ * daytime hours in IST: 8:00 AM (08:00) through 10:59 PM (22:59).
+ * Nothing sends from 11:00 PM (23:00) until 8:00 AM (08:00).
+ */
+function isWithinDaytimeSendWindow(date = new Date()) {
+  const { hourNum } = getIstClockParts(date);
+  return hourNum >= DAYTIME_SEND_START_HOUR_IST && hourNum < DAYTIME_SEND_END_HOUR_IST;
+}
 
 function normalizeEmailsPerMinute(val) {
   const num = parseInt(val, 10);
@@ -654,7 +694,17 @@ const scheduleAskShareMailers = async () => {
  * Runs every minute. Fetches up to `emailsPerMinute` pending emails whose scheduled
  * time has passed and sends them out in small concurrent batches.
  */
-const processMailQueue = async () => {
+const processMailQueue = async ({ now = new Date() } = {}) => {
+  if (!isWithinDaytimeSendWindow(now)) {
+    return {
+      sent: 0,
+      skipped: 0,
+      failed: 0,
+      outsideWindow: true,
+      message: 'Scheduled mailers only send between 8:00 AM and 11:00 PM IST',
+    };
+  }
+
   if (isQueueProcessing) {
     console.log('[Scheduler] Previous mail queue batch is still running. Skipping overlapping tick.');
     return { sent: 0, skipped: 0, failed: 0, busy: true };
@@ -672,7 +722,6 @@ const processMailQueue = async () => {
     }
 
     const emailsPerMinute = normalizeEmailsPerMinute(settingDoc?.value?.emailsPerMinute);
-    const now = new Date();
     // Fetch pending mails that are due for active/unpaused types capped by configured emailsPerMinute
     const pendingMails = await MailQueue.find({
       status: 'pending',
@@ -693,6 +742,11 @@ const processMailQueue = async () => {
 
     const BATCH_SIZE = 50;
     for (let i = 0; i < total; i += BATCH_SIZE) {
+      if (!isWithinDaytimeSendWindow()) {
+        console.log('[Scheduler] Entered quiet hours (11:00 PM - 8:00 AM IST). Halting remaining batches.');
+        break;
+      }
+
       // Re-check pause state between batches so clicking Pause mid-send stops remaining batches immediately
       const currentActiveSet = new Set(await getActiveUnpausedMailerTypes());
       if (currentActiveSet.size === 0) {
@@ -772,35 +826,19 @@ const processMailQueue = async () => {
  * Evaluates each mailer's configured daysOfWeek, sendTime, and specificDate.
  * If the current moment matches, it generates the appropriate mailers.
  */
-const runDynamicScheduledMailers = async () => {
+const runDynamicScheduledMailers = async (now = new Date()) => {
   try {
+    if (!isWithinDaytimeSendWindow(now)) {
+      return { skipped: true, outsideWindow: true };
+    }
+
     const settingDoc = await Setting.findOne({ key: 'scheduled_mailers_settings' });
     const settings = settingDoc?.value || {};
     if (settings.globalPaused === true) {
-      return;
+      return { skipped: true, paused: true };
     }
 
-    const now = new Date();
-    const istParts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(now);
-    const istMap = {};
-    for (const p of istParts) {
-      if (p.type !== 'literal') istMap[p.type] = p.value;
-    }
-    const weekdayLookup = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    const currentDay = weekdayLookup[istMap.weekday] ?? now.getDay();
-    const currentHours = istMap.hour === '24' ? '00' : istMap.hour;
-    const currentMinutes = istMap.minute;
-    const currentTimeStr = `${currentHours}:${currentMinutes}`;
-    const todayDateStr = `${istMap.year}-${istMap.month}-${istMap.day}`;
+    const { dateStr: todayDateStr, currentDay, timeStr: currentTimeStr } = getIstClockParts(now);
 
     const mailerTypes = ['CITY_INDUSTRY_SNAPSHOT', 'OFFER_OF_THE_DAY', 'ASK_SHARE'];
 
@@ -980,6 +1018,9 @@ const syncOpenedEmailActiveUsers = async ({ since = null } = {}) => {
 module.exports = {
   ALL_MAILER_TYPES,
   DEFAULT_EMAILS_PER_MINUTE,
+  DAYTIME_SEND_START_HOUR_IST,
+  DAYTIME_SEND_END_HOUR_IST,
+  isWithinDaytimeSendWindow,
   normalizeEmailsPerMinute,
   resolveScheduledOfferSubject,
   resolveSnapshotMatchDetails,

@@ -59,6 +59,13 @@ const stripEmailMarkdown = (text = '') => String(text || '')
   .replace(/\*([^*\n]+?)\*/g, '$1')
   .trim();
 
+const escapeEmailHtml = (text = '') => String(text || '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
 const signEmailTrackPayload = ({ userId, type, mailId = '', ts = '' }) => {
   const payload = `${String(userId || '')}:${String(type || '')}:${String(mailId || '')}:${String(ts || '')}`;
   return crypto.createHmac('sha256', EMAIL_TRACK_SECRET).update(payload).digest('hex').slice(0, 32);
@@ -437,46 +444,71 @@ const sendNewPostEmail = async (receiverEmail, receiverName, posterName, postId 
   await sendEmail(receiverEmail, subject, html);
 };
 
-// ─── 5b. Question Answered Email ─────────────────────────────────────────────
+// ─── 5b. Ask / Share Post Response Email ─────────────────────────────────────
 
-const sendQuestionAnsweredEmail = async (receiverEmail, receiverName, respondentName, questionTitle, answerSnippet, postId = null) => {
-  console.log(`[Email INIT] Preparing QuestionAnswered email for ${receiverEmail} (Author: ${receiverName}, Respondent: ${respondentName})`);
-  const subject = `💬 ${respondentName} answered your question on Connect`;
-  const cleanTitle = stripEmailMarkdown(questionTitle || 'Your Question');
+const sendQuestionAnsweredEmail = async (
+  receiverEmail,
+  receiverName,
+  respondentName,
+  postTitleOrContent,
+  responseSnippet,
+  postId = null,
+  postType = 'ask'
+) => {
+  const isSharePost = String(postType || '').toLowerCase() === 'share';
+  console.log(`[Email INIT] Preparing PostResponse email (${postType}) for ${receiverEmail} (Author: ${receiverName}, Respondent: ${respondentName})`);
+
+  const safeReceiver = escapeEmailHtml(receiverName || 'User');
+  const safeRespondent = escapeEmailHtml(respondentName || 'A member');
+  const cleanTitle = escapeEmailHtml(stripEmailMarkdown(postTitleOrContent || (isSharePost ? 'Your Shared Post' : 'Your Question')));
+  const safeSnippet = escapeEmailHtml(responseSnippet || '');
+
+  const subject = isSharePost
+    ? `💬 ${respondentName} responded to your shared post on Connect`
+    : `💬 ${respondentName} responded to your post on Connect`;
+  const heading = isSharePost ? 'New Response to Your Shared Post! 💬' : 'Your Ask Post Has a Response! 💡';
+  const introAction = isSharePost ? 'just responded to your shared post:' : 'just responded to your post:';
+  const postLabel = isSharePost ? 'Your Post:' : 'Your Ask:';
+  const responseLabel = `Response from ${safeRespondent}:`;
+  const ctaLabel = 'View Response →';
+
   const html = baseTemplate(`
-    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Your Question Has an Answer! 💡</h2>
+    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">${heading}</h2>
     <p style="margin:0 0 16px;color:#495057;font-size:15px;line-height:1.7;">
-      Hi <strong>${receiverName}</strong>,<br/>
-      <strong>${respondentName}</strong> just answered your question:
+      Hi <strong>${safeReceiver}</strong>,<br/>
+      <strong>${safeRespondent}</strong> ${introAction}
     </p>
 
     <div style="background:#F8FAFC;border-left:4px solid #FF4D00;padding:16px 20px;border-radius:8px;margin-bottom:20px;">
-      <p style="margin:0 0 8px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">Question:</p>
+      <p style="margin:0 0 8px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">${postLabel}</p>
       <p style="margin:0 0 12px;color:#09122E;font-size:14px;font-weight:600;line-height:1.5;">"${cleanTitle}"</p>
-      <p style="margin:0 0 4px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">Answer from ${respondentName}:</p>
-      <p style="margin:0;color:#353945;font-size:14px;line-height:1.6;">"${answerSnippet}"</p>
+      <p style="margin:0 0 4px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">${responseLabel}</p>
+      <p style="margin:0;color:#353945;font-size:14px;line-height:1.6;">"${safeSnippet}"</p>
     </div>
 
-    ${ctaButton(buildAskSharePostUrl(postId), 'View Answer →')}
+    ${ctaButton(buildAskSharePostUrl(postId), ctaLabel)}
   `);
   await sendEmail(receiverEmail, subject, html);
 };
 
-// ─── 5c. Answer Replied Email ───────────────────────────────────────────────
+// ─── 5c. Comment / Response Replied Email ───────────────────────────────────
 
 const sendAnswerRepliedEmail = async (receiverEmail, receiverName, replierName, replySnippet, postId = null) => {
   console.log(`[Email INIT] Preparing AnswerReplied email for ${receiverEmail} (Author: ${receiverName}, Replier: ${replierName})`);
-  const subject = `💬 ${replierName} replied to your answer on Connect`;
+  const safeReceiver = escapeEmailHtml(receiverName || 'User');
+  const safeReplier = escapeEmailHtml(replierName || 'A member');
+  const safeSnippet = escapeEmailHtml(replySnippet || '');
+  const subject = `💬 ${replierName} replied to your response on Connect`;
   const html = baseTemplate(`
-    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">New Reply to Your Answer! 💬</h2>
+    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">New Reply to Your Response! 💬</h2>
     <p style="margin:0 0 16px;color:#495057;font-size:15px;line-height:1.7;">
-      Hi <strong>${receiverName}</strong>,<br/>
-      <strong>${replierName}</strong> replied to your answer:
+      Hi <strong>${safeReceiver}</strong>,<br/>
+      <strong>${safeReplier}</strong> replied to your response:
     </p>
 
     <div style="background:#F8FAFC;border-left:4px solid #0066FF;padding:16px 20px;border-radius:8px;margin-bottom:20px;">
-      <p style="margin:0 0 4px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">Reply from ${replierName}:</p>
-      <p style="margin:0;color:#353945;font-size:14px;line-height:1.6;">"${replySnippet}"</p>
+      <p style="margin:0 0 4px;color:#777E90;font-size:12px;font-weight:700;text-transform:uppercase;">Reply from ${safeReplier}:</p>
+      <p style="margin:0;color:#353945;font-size:14px;line-height:1.6;">"${safeSnippet}"</p>
     </div>
 
     ${ctaButton(buildAskSharePostUrl(postId), 'View Reply →')}

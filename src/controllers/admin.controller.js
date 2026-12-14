@@ -1,5 +1,17 @@
 const asyncHandler = require('../utils/asyncHandler');
 const { success } = require('../utils/response');
+const { isWithinDaytimeSendWindow } = require('../services/scheduler.service');
+
+const ensureBroadcastDaytimeWindow = (res) => {
+  if (!isWithinDaytimeSendWindow()) {
+    res.status(400).json({
+      success: false,
+      message: 'Scheduled mailers and broadcast notifications only send between 8:00 AM and 11:00 PM IST. Nothing sends between 11:00 PM and 8:00 AM IST.',
+    });
+    return false;
+  }
+  return true;
+};
 const {
   getPositionsList,
   getPositionById,
@@ -914,6 +926,7 @@ const getCardClicksCtrl = asyncHandler(async (req, res) => {
  * Send an email broadcast to all users who clicked on a card
  */
 const broadcastCardMailerCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { id } = req.params;
   const { subject, htmlContent, days } = req.body;
 
@@ -1047,6 +1060,7 @@ const broadcastAllCardsMailerCountCtrl = asyncHandler(async (req, res) => {
  * Send bulk email to all users who clicked on any card in the last N days
  */
 const broadcastAllCardsMailerCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { subject, htmlContent, days = 15 } = req.body;
 
   if (!subject || !htmlContent) {
@@ -1118,6 +1132,7 @@ const broadcastAllCardsMailerCtrl = asyncHandler(async (req, res) => {
  * Send an SMS broadcast to all users who clicked on a card (DLT Template)
  */
 const broadcastCardSmsCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { id } = req.params;
   const { days } = req.body;
 
@@ -1251,6 +1266,7 @@ const toggleAuthBannerCtrl = asyncHandler(async (req, res) => {
  * Body: { title, description }
  */
 const broadcastOfferEmailCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { title, description, imageUrl, offerUrl, days = 'all' } = req.body;
   if (!title || !description) {
     return res.status(400).json({ success: false, message: 'title and description are required' });
@@ -1264,6 +1280,7 @@ const broadcastOfferEmailCtrl = asyncHandler(async (req, res) => {
  * Requires title and description
  */
 const sendBroadcastNotificationCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { error } = broadcastNotificationSchema.validate(req.body);
   if (error) {
     return res.status(400).json({
@@ -1405,6 +1422,7 @@ const downloadStageIncompleteProfilesCSVCtrl = asyncHandler(async (req, res) => 
  * Body: { days, stage }
  */
 const sendIncompleteProfileSmsCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { days = 'all', stage = 'incomplete_profile' } = req.body;
   const resolvedStage = VALID_INCOMPLETE_SMS_STAGES.includes(stage) ? stage : 'incomplete_profile';
 
@@ -1441,6 +1459,7 @@ const getGeneralUserCountCtrl = asyncHandler(async (req, res) => {
  * Body: { days, message, templateId }
  */
 const sendGeneralSmsBroadcastCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { error } = generalSmsBroadcastSchema.validate(req.body);
   if (error) {
     return res.status(400).json({
@@ -1484,6 +1503,7 @@ const getTargetedEmailUserCountCtrl = asyncHandler(async (req, res) => {
  * Body: { days, subject, htmlContent }
  */
 const sendTargetedEmailBroadcastCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { error } = targetedEmailBroadcastSchema.validate(req.body);
   if (error) {
     return res.status(400).json({
@@ -1544,6 +1564,7 @@ const getVerificationEmailUserCountCtrl = asyncHandler(async (req, res) => {
  * Body: { days }
  */
 const sendVerificationEmailBroadcastCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { days = 'all' } = req.body;
   const recipients = await getUnverifiedEmailUsersByRegistration(days);
 
@@ -1670,6 +1691,7 @@ const getIncompleteProfileEmailCountCtrl = asyncHandler(async (req, res) => {
  * Body: { stage, days, subject, htmlContent }
  */
 const sendIncompleteProfileEmailBroadcastCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
   const { stage = 'incomplete_profile', days = 'all', subject = '', htmlContent = '' } = req.body;
   if (!VALID_INCOMPLETE_EMAIL_STAGES.includes(stage)) {
     return res.status(400).json({ success: false, message: 'Invalid stage parameter' });
@@ -2776,7 +2798,7 @@ const triggerProcessQueueCtrl = asyncHandler(async (req, res) => {
   console.log('[Admin] Manually triggering Mail Queue Processor...');
   const result = await processMailQueue();
 
-  success(res, result, 'Mail queue processed successfully');
+  success(res, result, result?.outsideWindow ? result.message : 'Mail queue processed successfully');
 });
 
 const {

@@ -140,17 +140,43 @@ const getLikedUsers = async (userId, search = '', filter = '') => {
   return result;
 };
 
+const clearPendingRequestsBetweenUsers = (userAId, userBId) =>
+  UserRequests.deleteMany({
+    $or: [
+      { senderId: userAId, receiverId: userBId },
+      { senderId: userBId, receiverId: userAId },
+    ],
+  });
+
 const sendConnectionRequest = async (senderId, receiverId) => {
-  const [sender, receiver] = await Promise.all([
+  if (String(senderId) === String(receiverId)) {
+    throw new Error('Cannot connect with yourself');
+  }
+
+  const [sender, receiver, existingConnection] = await Promise.all([
     User.findById(senderId).populate('userDetailId'),
     User.findById(receiverId).populate('userDetailId'),
+    UserConnections.findOne({
+      $or: [
+        { connection1Id: senderId, connection2Id: receiverId },
+        { connection1Id: receiverId, connection2Id: senderId },
+      ],
+    }),
   ]);
 
   if (!receiver) {
     throw new Error('Receiver not found');
   }
 
+  if (existingConnection) {
+    await clearPendingRequestsBetweenUsers(senderId, receiverId);
+    return { isConnected: true, connection: existingConnection };
+  }
+
   if (receiver.userDetailId?.fastConnect || receiver.userDetailId?.isBusinessProfile === true) {
+    // Clean up any leftover pending requests in either direction before creating the instant connection
+    await clearPendingRequestsBetweenUsers(senderId, receiverId);
+
     // Create the connection instantly
     const connection = await UserConnections.create({
       connection1Id: senderId,
@@ -184,6 +210,11 @@ const sendConnectionRequest = async (senderId, receiverId) => {
     }
 
     return { isConnected: true, connection };
+  }
+
+  const existingPending = await UserRequests.findOne({ senderId, receiverId, status: 'pending' });
+  if (existingPending) {
+    return existingPending;
   }
 
   const request = await UserRequests.create({ senderId, receiverId });

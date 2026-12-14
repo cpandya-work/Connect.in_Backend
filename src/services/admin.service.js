@@ -1640,12 +1640,12 @@ const getDashboardStats = async () => {
   const [
     totalUsers,
     totalConnections,
-    totalConnectionRequests,
+    pendingConnectionRequestDocs,
     totalLikes,
     totalOffers,
     totalAskedItems,
     totalSharedItems,
-    shareViewsAgg,
+    askShareEngagementAgg,
     totalChatMessages,
     chatConversationsAgg,
     incompleteDetails,
@@ -1659,14 +1659,42 @@ const getDashboardStats = async () => {
   ] = await Promise.all([
     User.countDocuments({}),
     UserConnections.countDocuments({}),
-    UserRequests.countDocuments({ status: 'pending' }),
+    UserRequests.find({ status: 'pending' })
+      .populate('senderId', 'userDetailId')
+      .populate('receiverId', 'userDetailId')
+      .select('senderId receiverId')
+      .lean(),
     UserLikes.countDocuments({}),
     Card.countDocuments({}),
     Post.countDocuments(ASK_POST_FILTER),
     Post.countDocuments(SHARE_POST_FILTER),
     Post.aggregate([
-      { $match: SHARE_POST_FILTER },
-      { $group: { _id: null, totalViews: { $sum: { $ifNull: ['$views', 0] } } } }
+      { $match: { isApproved: true } },
+      {
+        $project: {
+          views: { $ifNull: ['$views', 0] },
+          responses: {
+            $max: [
+              { $ifNull: ['$commentsCount', 0] },
+              { $size: { $ifNull: ['$comments', []] } }
+            ]
+          },
+          isShare: {
+            $or: [
+              { $eq: ['$postType', 'share'] },
+              { $eq: ['$targetSegments.postType', 'share'] }
+            ]
+          }
+        }
+      },
+      {
+        $group: {
+          _id: null,
+          totalAskShareViews: { $sum: '$views' },
+          totalAskShareResponses: { $sum: '$responses' },
+          totalShareViews: { $sum: { $cond: ['$isShare', '$views', 0] } }
+        }
+      }
     ]),
     UserChat.countDocuments({}),
     UserChat.aggregate([
@@ -1740,12 +1768,59 @@ const getDashboardStats = async () => {
 
   const totalChatConversations = chatConversationsAgg[0]?.count || 0;
   const totalAdClicks = adClicksAgg[0]?.totalAdClicks || 0;
-  const totalShareViews = shareViewsAgg[0]?.totalViews || 0;
+  const totalShareViews = askShareEngagementAgg[0]?.totalShareViews || 0;
+  const totalAskShareViews = askShareEngagementAgg[0]?.totalAskShareViews || 0;
+  const totalAskShareResponses = askShareEngagementAgg[0]?.totalAskShareResponses || 0;
 
   const incompleteIds = incompleteDetails.map(d => d._id);
-  const totalCompleteProfiles = await User.countDocuments({
-    userDetailId: { $exists: true, $ne: null, $nin: incompleteIds }
-  });
+  const [verifiedDetails, basicDetails, interestDetails, industryDetails] = await Promise.all([
+    UserDetail.find(VERIFIED_EMAIL_DETAIL_FILTER).select('_id').lean(),
+    UserDetail.find(BASIC_PROFILE_DONE_DETAIL_FILTER).select('_id').lean(),
+    UserDetail.find({
+      interests: { $elemMatch: { $type: 'string', $regex: /\S/ } }
+    }).select('_id').lean(),
+    UserDetail.find({
+      $or: [
+        { industry: { $type: 'objectId' } },
+        { industry: { $type: 'string', $regex: /\S/ } }
+      ]
+    }).select('_id').lean()
+  ]);
+  const verifiedIds = verifiedDetails.map(d => d._id);
+  const basicIds = basicDetails.map(d => d._id);
+  const interestDetailIds = interestDetails.map(d => d._id);
+  const industryDetailIds = industryDetails.map(d => d._id);
+
+  const [
+    totalCompleteProfiles,
+    totalEmailVerifiedUsers,
+    totalBasicProfileUsers,
+    totalUsersWithInterests,
+    totalUsersWithIndustry
+  ] = await Promise.all([
+    User.countDocuments({
+      userDetailId: { $exists: true, $ne: null, $nin: incompleteIds }
+    }),
+    User.countDocuments({
+      userDetailId: { $exists: true, $ne: null, $in: verifiedIds }
+    }),
+    User.countDocuments({
+      userDetailId: { $exists: true, $ne: null, $in: basicIds }
+    }),
+    User.countDocuments({
+      userDetailId: { $exists: true, $ne: null, $in: interestDetailIds }
+    }),
+    User.countDocuments({
+      userDetailId: { $exists: true, $ne: null, $in: industryDetailIds }
+    })
+  ]);
+
+  const emailVerifiedPercentage = totalUsers > 0
+    ? parseFloat(((totalEmailVerifiedUsers / totalUsers) * 100).toFixed(1))
+    : 0;
+  const basicProfilePercentage = totalUsers > 0
+    ? parseFloat(((totalBasicProfileUsers / totalUsers) * 100).toFixed(1))
+    : 0;
 
   const completeProfilePercentage = totalUsers > 0
     ? parseFloat(((totalCompleteProfiles / totalUsers) * 100).toFixed(1))
@@ -1779,19 +1854,36 @@ const getDashboardStats = async () => {
     ? parseFloat(((completedVerifiedProfiles / totalCompletedUserProfiles) * 100).toFixed(1))
     : 0;
 
+  const totalConnectionRequests = pendingConnectionRequestDocs.length;
+  const totalIncomingConnectionRequests = pendingConnectionRequestDocs.filter(
+    r => r.senderId && r.senderId.userDetailId
+  ).length;
+  const totalPendingConnectionRequests = pendingConnectionRequestDocs.filter(
+    r => r.receiverId && r.receiverId.userDetailId
+  ).length;
+
   return {
     totalUsers,
     totalConnections,
     totalConnectionRequests,
-    totalPendingConnectionRequests: totalConnectionRequests,
+    totalIncomingConnectionRequests,
+    totalPendingConnectionRequests,
     totalLikes,
     totalOffers,
     totalAskedItems,
     totalSharedItems,
     totalShareViews,
+    totalAskShareViews,
+    totalAskShareResponses,
     totalChatMessages,
     totalChatConversations,
     totalCompleteProfiles,
+    totalEmailVerifiedUsers,
+    emailVerifiedPercentage,
+    totalBasicProfileUsers,
+    basicProfilePercentage,
+    totalUsersWithInterests,
+    totalUsersWithIndustry,
     totalIncompleteProfiles: totalUsers - totalCompleteProfiles,
     completeProfilePercentage,
     completedVerifiedProfiles,
@@ -1832,6 +1924,24 @@ const getStatsTrend = async (statId) => {
 
     const label = start.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     trends.push({ start, end, label });
+  }
+
+  if (statId === 'asked-shared') {
+    const results = await Promise.all(
+      trends.map(async (t) => {
+        const [askedCount, sharedCount] = await Promise.all([
+          Post.countDocuments({ ...ASK_POST_FILTER, createdAt: { $gte: t.start, $lte: t.end } }),
+          Post.countDocuments({ ...SHARE_POST_FILTER, createdAt: { $gte: t.start, $lte: t.end } })
+        ]);
+        return {
+          date: t.label,
+          askedCount,
+          sharedCount,
+          count: askedCount + sharedCount
+        };
+      })
+    );
+    return results;
   }
 
   if (statId === 'likes-shares') {

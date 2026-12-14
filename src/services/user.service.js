@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
 const User = require('../models/User.model');
 const UserDetail = require('../models/UserDetail.model');
 const DeletedUser = require('../models/DeletedUser.model');
@@ -160,83 +161,101 @@ const updateProfile = async (userId, updates, files) => {
   if (!user || !user.userDetailId) throw new Error('Profile not found');
 
   const detail = user.userDetailId;
+  const payload = { ...updates };
+  const unsetFields = {};
 
   // Approval status/reason are admin-controlled only — never trust these from the client
-  delete updates.businessApprovalStatus;
-  delete updates.businessRejectionReason;
+  delete payload.businessApprovalStatus;
+  delete payload.businessRejectionReason;
 
-  const isBusiness = detail.isBusinessProfile === true || updates.isBusinessProfile === 'true' || updates.isBusinessProfile === true;
+  const isBusiness = detail.isBusinessProfile === true || payload.isBusinessProfile === 'true' || payload.isBusinessProfile === true;
 
   if (files) {
     if (files.businessDocument && files.businessDocument[0]) {
-      updates.businessDocument = files.businessDocument[0].path;
+      payload.businessDocument = files.businessDocument[0].path;
       // Re-submitting a document after a rejection puts it back up for review
       if (detail.businessApprovalStatus === 'rejected') {
-        updates.businessApprovalStatus = 'pending';
-        updates.businessRejectionReason = undefined;
+        payload.businessApprovalStatus = 'pending';
+        unsetFields.businessRejectionReason = 1;
       }
     }
     if (files.profileImage && files.profileImage[0]) {
       if (detail.profileImage) {
         await deleteFromCloudinary(detail.profileImage);
       }
-      updates.profileImage = files.profileImage[0].path;
+      payload.profileImage = files.profileImage[0].path;
       if (isBusiness) {
         if (detail.businessLogo && detail.businessLogo !== detail.profileImage) {
           await deleteFromCloudinary(detail.businessLogo);
         }
-        updates.businessLogo = files.profileImage[0].path;
+        payload.businessLogo = files.profileImage[0].path;
       }
     }
     if (files.coverImage && files.coverImage[0]) {
       if (detail.coverImage) {
         await deleteFromCloudinary(detail.coverImage);
       }
-      updates.coverImage = files.coverImage[0].path;
+      payload.coverImage = files.coverImage[0].path;
       if (isBusiness) {
         if (detail.businessCoverImage && detail.businessCoverImage !== detail.coverImage) {
           await deleteFromCloudinary(detail.businessCoverImage);
         }
-        updates.businessCoverImage = files.coverImage[0].path;
+        payload.businessCoverImage = files.coverImage[0].path;
       }
     }
   }
 
-  if (updates.habits && typeof updates.habits === 'string') updates.habits = updates.habits.split(',').map(h => h.trim()).filter(Boolean);
-  if (updates.interests && typeof updates.interests === 'string') updates.interests = updates.interests.split(',').map(i => i.trim()).filter(Boolean);
-  if (updates.skills && typeof updates.skills === 'string') updates.skills = updates.skills.split(',').map(s => s.trim()).filter(Boolean);
-  if (updates.sports && typeof updates.sports === 'string') updates.sports = updates.sports.split(',').map(s => s.trim()).filter(Boolean);
-  if (updates.fastConnect !== undefined) {
-    updates.fastConnect = updates.fastConnect === 'true' || updates.fastConnect === true;
+  if (payload.habits && typeof payload.habits === 'string') payload.habits = payload.habits.split(',').map(h => h.trim()).filter(Boolean);
+  if (payload.interests && typeof payload.interests === 'string') payload.interests = payload.interests.split(',').map(i => i.trim()).filter(Boolean);
+  if (payload.skills && typeof payload.skills === 'string') payload.skills = payload.skills.split(',').map(s => s.trim()).filter(Boolean);
+  if (payload.sports && typeof payload.sports === 'string') payload.sports = payload.sports.split(',').map(s => s.trim()).filter(Boolean);
+  if (payload.fastConnect !== undefined) {
+    payload.fastConnect = payload.fastConnect === 'true' || payload.fastConnect === true;
   }
-  if (updates.isPrivateProfile !== undefined) {
-    updates.isPrivateProfile = updates.isPrivateProfile === 'true' || updates.isPrivateProfile === true;
+  if (payload.isPrivateProfile !== undefined) {
+    payload.isPrivateProfile = payload.isPrivateProfile === 'true' || payload.isPrivateProfile === true;
   }
-  if (updates.emailPreferences) {
-    if (typeof updates.emailPreferences === 'string') {
+  if (payload.password !== undefined) {
+    if (typeof payload.password === 'string' && payload.password.trim()) {
+      payload.originalPassword = payload.password;
+      payload.password = await bcrypt.hash(payload.password, 12);
+    } else {
+      delete payload.password;
+    }
+  }
+  if (payload.emailPreferences) {
+    if (typeof payload.emailPreferences === 'string') {
       try {
-        updates.emailPreferences = JSON.parse(updates.emailPreferences);
+        payload.emailPreferences = JSON.parse(payload.emailPreferences);
       } catch (e) {
         // ignore error if not JSON
       }
     }
-    if (typeof updates.emailPreferences === 'object') {
-      detail.emailPreferences = {
+    if (typeof payload.emailPreferences === 'object') {
+      payload.emailPreferences = {
         ...(detail.emailPreferences?.toObject ? detail.emailPreferences.toObject() : detail.emailPreferences || {}),
-        ...updates.emailPreferences
+        ...payload.emailPreferences
       };
-      delete updates.emailPreferences;
     }
   }
 
-  Object.assign(detail, updates);
-  await detail.save();
+  // Use targeted $set update so unmodified legacy fields (e.g., string city or legacy status)
+  // do not fail Mongoose full-document validation on partial updates like toggling fastConnect.
+  const updateQuery = { $set: payload };
+  if (Object.keys(unsetFields).length > 0) {
+    updateQuery.$unset = unsetFields;
+  }
+
+  const updatedDetail = await UserDetail.findByIdAndUpdate(detail._id, updateQuery, {
+    new: true,
+    runValidators: false,
+  });
 
   return {
     phoneNumber: user.phoneNumber,
-    email: detail.email,
-    password: detail.password, // Show encoded/hashed password
-    ...detail.toObject(),
+    email: updatedDetail.email,
+    password: updatedDetail.password, // Show encoded/hashed password
+    ...updatedDetail.toObject(),
   };
 };
 

@@ -1,5 +1,6 @@
 const cron = require('node-cron');
 const {
+  isWithinDaytimeSendWindow,
   processMailQueue,
   runDynamicScheduledMailers,
   syncOpenedEmailActiveUsers,
@@ -8,15 +9,19 @@ const { runDailySharePrompts } = require('../services/sharePrompt.service');
 
 // Initialize Cron Jobs
 const initCronJobs = () => {
-  console.log('[Cron] Initializing scheduled mailer cron jobs...');
+  console.log('[Cron] Initializing scheduled mailer & broadcast cron jobs (8:00 AM - 11:00 PM IST)...');
 
-  // 1. Dynamic Scheduler Checker & Per-Minute Queue Processor (runs every minute: * * * * *)
-  // Checks configured mailer schedules, Share Prompts, and sends up to `emailsPerMinute` queued emails.
+  // 1. Dynamic Scheduler Checker, Share Prompts & Per-Minute Queue Processor (runs every minute: * * * * *)
+  // Share Prompts run at their configured schedule; scheduled mailers & mail queue only run between 8 AM and 11 PM IST.
   cron.schedule('* * * * *', async () => {
-    try {
-      await runDynamicScheduledMailers();
-    } catch (err) {
-      console.error('[Cron] Error running dynamic scheduled mailers:', err);
+    const inDaytimeWindow = isWithinDaytimeSendWindow();
+
+    if (inDaytimeWindow) {
+      try {
+        await runDynamicScheduledMailers();
+      } catch (err) {
+        console.error('[Cron] Error running dynamic scheduled mailers:', err);
+      }
     }
 
     try {
@@ -25,24 +30,27 @@ const initCronJobs = () => {
       console.error('[Cron] Error running daily share prompts:', err);
     }
 
-    try {
-      await processMailQueue();
-    } catch (err) {
-      console.error('[Cron] Error running mail queue processor:', err);
+    if (inDaytimeWindow) {
+      try {
+        await processMailQueue();
+      } catch (err) {
+        console.error('[Cron] Error running mail queue processor:', err);
+      }
     }
-  });
+  }, { timezone: 'Asia/Kolkata' });
 
-  // 2. Hourly batch process: mark every user who opened an email as active in `users`
+  // 2. Hourly Broadcast Notification active-user sync cron (8:00 AM - 10:00 PM IST only)
   // Updates User.lastActiveAt / User.lastEmailOpenedAt via $max so Broadcast active-user filters include them.
-  cron.schedule('0 * * * *', async () => {
+  cron.schedule('0 8-22 * * *', async () => {
+    if (!isWithinDaytimeSendWindow()) return;
     try {
       await syncOpenedEmailActiveUsers();
     } catch (err) {
       console.error('[Cron] Error syncing opened email active users:', err);
     }
-  });
+  }, { timezone: 'Asia/Kolkata' });
 
-  console.log('[Cron] Scheduled mailer cron jobs initialized successfully.');
+  console.log('[Cron] Scheduled mailer & broadcast cron jobs initialized successfully.');
 };
 
 module.exports = {

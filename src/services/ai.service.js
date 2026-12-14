@@ -590,9 +590,97 @@ async function autoTagPostInterests(postText, postType = 'ask') {
   return normalizeTaggedInterests(matched, availableInterests);
 }
 
+/**
+ * Derive a concise, content-specific Subject line directly from a Share Prompt post's message body.
+ * Avoids generic boilerplate like "Job posts in Chennai" or "IT Job Opportunities in Chennai".
+ */
+async function generateShareSubjectFromMessage(content, { category = '', city = '', targetType = 'interest', previousTopics = [] } = {}) {
+  const cleanBody = String(content || '').trim();
+  const isIndustry = String(targetType || '').toLowerCase() === 'industry';
+  const apiKey = process.env.OPENAI_API_KEY;
+
+  const cleanSubject = (raw) => String(raw || '')
+    .replace(/^#+\s*/, '')
+    .replace(/^(?:\*{1,2})?\s*(?:subject|headline|title)\s*:\s*(?:\*{1,2})?\s*/i, '')
+    .replace(/^["'\s]+|["'\s]+$/g, '')
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/\*([^*\n]+?)\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleanBody && apiKey && apiKey.startsWith('sk-')) {
+    try {
+      const prevText = Array.isArray(previousTopics) && previousTopics.length > 0
+        ? `\nAvoid repeating or closely paraphrasing these prior subjects:\n${previousTopics.slice(0, 12).map((t) => `- ${t}`).join('\n')}`
+        : '';
+
+      const systemPrompt = isIndustry
+        ? `You write crisp email/feed Subject lines for Connect.in based strictly on the job-post message provided. Summarize the specific companies, job roles, or hiring highlight mentioned inside the message in 6 to 13 words (max 95 characters). Example style: "Zoho & Freshworks Hiring Backend Engineers in Chennai" or "3 Verified Accounting & Audit Roles Open in Mumbai". NEVER output generic templates like "Job Posts in ${city || 'City'}", "Verified ${category} Job Opportunities in ${city}", or "${category} Jobs in ${city}". Return ONLY the plain Subject text with no quotes, no "Subject:" prefix, and no markdown.${prevText}`
+        : `You write crisp email/feed Subject lines for Connect.in based strictly on the shared message provided. Summarize the specific insight, event, news, or key takeaway from the message in 6 to 13 words (max 95 characters). NEVER output generic templates like "${category} Insights for ${city}" or "${category} Updates in ${city}". Return ONLY the plain Subject text with no quotes, no "Subject:" prefix, and no markdown.${prevText}`;
+
+      const response = await axios.post(
+        'https://api.openai.com/v1/chat/completions',
+        {
+          model: process.env.OPENAI_PROMPT_MODEL || 'gpt-4o-mini',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: cleanBody.slice(0, 2500) }
+          ],
+          max_tokens: 50,
+          temperature: 0.4,
+        },
+        {
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          timeout: 10000,
+        }
+      );
+
+      const generated = cleanSubject(response.data?.choices?.[0]?.message?.content);
+      if (generated && generated.length >= 10) {
+        return generated;
+      }
+    } catch (err) {
+      console.error('OpenAI Share Subject generation error:', err.message);
+    }
+  }
+
+  // Heuristic fallback when OpenAI is offline/unavailable: extract concrete details from message lines
+  const lines = cleanBody
+    .split('\n')
+    .map((l) => cleanSubject(l.replace(/^[-•*\d.)]+\s*/, '')))
+    .filter((l) => l && !/^https?:\/\//i.test(l) && !/please verify openings|live web search is unavailable/i.test(l));
+
+  if (isIndustry) {
+    const companyLine = lines.find((l) => /^company\s*:/i.test(l));
+    const roleLine = lines.find((l) => /^(?:job title|role|position)\s*:/i.test(l));
+    const companyVal = companyLine ? companyLine.replace(/^company\s*:\s*/i, '').trim() : '';
+    const roleVal = roleLine ? roleLine.replace(/^(?:job title|role|position)\s*:\s*/i, '').trim() : '';
+    if (companyVal && roleVal) {
+      return `${companyVal} Hiring ${roleVal}${city ? ` in ${city}` : ''}`.slice(0, 95);
+    }
+    if (roleVal) {
+      return `${roleVal} Opening${city ? ` in ${city}` : ''}`.slice(0, 95);
+    }
+  }
+
+  const informativeLine = lines.find((l) => l.length >= 18) || lines[0] || '';
+  if (informativeLine) {
+    const firstSentence = informativeLine.split(/(?<=[.!?])\s+/)[0].replace(/[.]+$/, '').trim();
+    if (firstSentence.length <= 95) return firstSentence;
+    return `${firstSentence.slice(0, 92).trim()}...`;
+  }
+
+  const parts = [category, city].filter(Boolean);
+  return parts.length > 0 ? parts.join(' Highlights — ') : 'Community Update';
+}
+
 module.exports = {
   generateAiQuestion,
   generateAiAnswer,
+  generateShareSubjectFromMessage,
   autoTagPostInterests,
   recommendPeopleAndBusinesses,
   rankProfilesByAiProfileMatch

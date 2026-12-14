@@ -8,7 +8,7 @@ const UserDetail = require('../models/UserDetail.model');
 const City = require('../models/City.model');
 const Industry = require('../models/Industry.model');
 const Setting = require('../models/Setting.model');
-const { generateAiQuestion, recommendPeopleAndBusinesses } = require('./ai.service');
+const { generateShareSubjectFromMessage, recommendPeopleAndBusinesses } = require('./ai.service');
 const {
   CONNECT_INTEREST_INSTRUCTIONS,
   isMetroCityName,
@@ -681,6 +681,40 @@ function splitHeadlineAndBody(rawText, fallbackHeadline) {
   };
 }
 
+function escapeRegexChars(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Detect boilerplate/generic subjects (e.g. "IT Job Opportunities in Chennai",
+ * "Job posts in Chennai") or subjects already used for this (Category x City) combo.
+ */
+function isGenericOrDuplicateSubject(subject, { category = '', city = '', previousTopics = [] } = {}) {
+  const clean = stripMarkdownTitleMarkers(subject).toLowerCase().trim();
+  if (!clean || clean.length < 10) return true;
+
+  if (Array.isArray(previousTopics)) {
+    const isDuplicate = previousTopics.some(
+      (prev) => stripMarkdownTitleMarkers(prev).toLowerCase().trim() === clean
+    );
+    if (isDuplicate) return true;
+  }
+
+  const cat = escapeRegexChars(String(category || '').toLowerCase().trim());
+  const cty = escapeRegexChars(String(city || '').toLowerCase().trim());
+  const genericPatterns = [
+    /^(?:verified\s+)?(?:latest\s+)?job\s+(?:posts?|openings?|opportunities?|vacancies)(?:\s+(?:in|for)\s+.+)?$/i,
+    /^(?:current\s+updates?|essential\s+guide|recent\s+highlights?)\b/i,
+  ];
+  if (cat && cty) {
+    genericPatterns.push(
+      new RegExp(`^(?:verified\\s+)?${cat}\\s+(?:job\\s+)?(?:posts?|jobs?|openings?|opportunities?|vacancies|insights?|updates?|highlights?|guide)(?:\\s+(?:in|for|around)\\s+${cty})?(?:\\s*[:\\-—].*)?$`, 'i'),
+      new RegExp(`^${cat}\\s*(?:[:\\-—]|in|for)\\s*${cty}$`, 'i')
+    );
+  }
+  return genericPatterns.some((rx) => rx.test(clean));
+}
+
 /**
  * Generate Article (for Interest) or Verified Job Opportunities (for Industry)
  * for a single City using the Connect Master Prompt and OpenAI web search when needed.
@@ -697,10 +731,30 @@ async function generatePromptPostContent(prompt, cityInfo) {
 
   const apiKey = process.env.OPENAI_API_KEY;
   const enableWebSearch = isIndustry || mode === 'Latest Updates' || mode === 'Mixed';
+  const previousTopics = await getPreviousTopicsForCombo(prompt.targetType, prompt.targetValue, cityId);
+
+  const resolveMessageBasedSubject = async (candidate, bodyText) => {
+    const cleanCandidate = stripMarkdownTitleMarkers(candidate);
+    if (
+      cleanCandidate &&
+      !isGenericOrDuplicateSubject(cleanCandidate, {
+        category: prompt.targetValue,
+        city: cityName,
+        previousTopics,
+      })
+    ) {
+      return cleanCandidate;
+    }
+    return await generateShareSubjectFromMessage(bodyText, {
+      category: prompt.targetValue,
+      city: cityName,
+      targetType: prompt.targetType,
+      previousTopics,
+    });
+  };
 
   if (apiKey && apiKey.startsWith('sk-')) {
     try {
-      const previousTopics = await getPreviousTopicsForCombo(prompt.targetType, prompt.targetValue, cityId);
       const masterPromptText = buildConnectMasterPrompt({
         contentType: isIndustry ? 'Industry' : 'Interest',
         category: prompt.targetValue,
@@ -734,13 +788,12 @@ async function generatePromptPostContent(prompt, cityInfo) {
 
       const rawText = extractResponsesOutputText(response.data);
       if (rawText) {
-        const defaultHeading = isIndustry
-          ? `${prompt.targetValue} Job Opportunities in ${cityName}`
-          : `${prompt.targetValue} Insights for ${cityName}`;
-        const split = splitHeadlineAndBody(rawText, defaultHeading);
+        const split = splitHeadlineAndBody(rawText, '');
+        const bodyContent = split.content || rawText.trim();
+        const subject = await resolveMessageBasedSubject(customQuestion || split.question, bodyContent);
         return {
-          question: customQuestion || split.question,
-          content: split.content,
+          question: subject,
+          content: bodyContent,
         };
       }
     } catch (err) {
@@ -750,10 +803,10 @@ async function generatePromptPostContent(prompt, cityInfo) {
 
   // Fallback template if OpenAI is unavailable or offline
   if (isIndustry) {
-    const fallbackQuestion = customQuestion || `Verified ${prompt.targetValue} Job Opportunities in ${cityName}`;
     const fallbackContent = customGuidance
       ? `Job opportunities update for ${prompt.targetValue} professionals in ${cityName} (${ageLabel}):\n\n${customGuidance}\n\nPlease verify openings on each employer's official careers page before applying.`
       : `Live web search is unavailable right now to verify current ${prompt.targetValue} vacancies in ${cityName}. Check official employer career portals or share verified openings you know in ${cityName} below.`;
+    const fallbackQuestion = await resolveMessageBasedSubject(customQuestion, fallbackContent);
     return { question: fallbackQuestion, content: fallbackContent };
   }
 
@@ -762,10 +815,10 @@ async function generatePromptPostContent(prompt, cityInfo) {
     : mode === 'Evergreen'
       ? 'Essential guide and perspectives'
       : 'Recent highlights and practical takeaways';
-  const fallbackQuestion = customQuestion || `${prompt.targetValue} in ${cityName}: ${articlePrefix}`;
   const fallbackContent = customGuidance
     ? `${articlePrefix} on ${prompt.targetValue} for our ${cityName} community:\n\n${customGuidance}\n\nWhat has your experience with ${prompt.targetValue} in ${cityName} been recently?`
     : `${articlePrefix} in ${prompt.targetValue} tailored for members in ${cityName} (${ageLabel}).\n\nWhat trends, tips, or experiences around ${prompt.targetValue} would you recommend to fellow members in ${cityName}?`;
+  const fallbackQuestion = await resolveMessageBasedSubject(customQuestion, fallbackContent);
   return { question: fallbackQuestion, content: fallbackContent };
 }
 
@@ -802,9 +855,13 @@ async function publishSharePromptForCity(prompt, senderUser, cityInfo, todayStr 
     let resolvedQuestion = generated.question;
     if (!resolvedQuestion && generated.content) {
       try {
-        resolvedQuestion = await generateAiQuestion(generated.content, 'share', targetSegments);
+        resolvedQuestion = await generateShareSubjectFromMessage(generated.content, {
+          category: prompt.targetValue,
+          city: cityInfo.cityName,
+          targetType: prompt.targetType,
+        });
       } catch (err) {
-        resolvedQuestion = `${prompt.targetValue} — ${cityInfo.cityName}`;
+        resolvedQuestion = `${prompt.targetValue} Highlights — ${cityInfo.cityName}`;
       }
     }
 
@@ -1193,6 +1250,8 @@ module.exports = {
   ALL_AGE_BRACKETS,
   VALID_CONTENT_MODES,
   normalizeAgeGroups,
+  isGenericOrDuplicateSubject,
+  generatePromptPostContent,
   generateNextPromptCode,
   getSharePromptSettings,
   updateSharePromptSettings,

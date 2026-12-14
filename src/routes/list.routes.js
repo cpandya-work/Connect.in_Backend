@@ -12,6 +12,8 @@ router.get('/companies', listCompaniesCtrl);
 router.get('/positions', listPositionsCtrl);
 router.get('/position', listPositionsCtrl);
 router.get('/business-categories', listBusinessCategoriesCtrl);
+router.get('/offer-categories', listOfferCategoriesCtrl);
+router.get('/cards', optionalAuth, listCardsCtrl);
 router.get('/featured-offer', optionalAuth, getFeaturedOfferCtrl);
 router.post('/cards/:id/click', optionalAuth, clickCardCtrl);
 router.get('/email-open', trackEmailOpenCtrl);
@@ -23,9 +25,7 @@ router.use(protect);
 router.get('/skill', listSkillCtrl);
 router.get('/interest', listInterestCtrl);
 router.get('/habits', listHabitsCtrl);
-router.get('/cards', listCardsCtrl);
 router.get('/popup-offer', getPopupOfferCtrl);
 router.get('/sport', listSportCtrl);
-router.get('/offer-categories', listOfferCategoriesCtrl);
 
 module.exports = router;

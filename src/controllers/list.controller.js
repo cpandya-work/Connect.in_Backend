@@ -73,6 +73,30 @@ const filterEligibleCardsForUser = async (cards, userDetail) => {
 };
 
 
+const resolveEligibleCardsForRequest = async (cards, reqUser) => {
+  if (!Array.isArray(cards) || cards.length === 0) return [];
+
+  if (reqUser) {
+    const user = await reqUser.populate({
+      path: 'userDetailId',
+      populate: { path: 'city', select: 'name' }
+    });
+    const userDetail = user?.userDetailId;
+    if (!userDetail) return [];
+    return await filterEligibleCardsForUser(cards, userDetail);
+  }
+
+  const unrestricted = cards.filter((card) => {
+    const hasAgeTarget = (card.targetAgeMin !== null && card.targetAgeMin !== undefined && card.targetAgeMin > 0)
+      || (card.targetAgeMax !== null && card.targetAgeMax !== undefined && card.targetAgeMax > 0);
+    const hasCityTarget = Array.isArray(card.targetCities) && card.targetCities.length > 0;
+    const hasPositionTarget = Array.isArray(card.targetPositions) && card.targetPositions.length > 0;
+    return !hasAgeTarget && !hasCityTarget && !hasPositionTarget;
+  });
+
+  return unrestricted.length > 0 ? unrestricted : cards;
+};
+
 const listCityCtrl = asyncHandler(async (req, res) => {
   const city = await CityModel.find().sort({ isMetro: -1, name: 1 });
   success(res, { city }, 'City list fetched');
@@ -141,18 +165,7 @@ const listHabitsCtrl = asyncHandler(async (req, res) => {
     const cards = await CardModel.find(query)
       .sort({ createdAt: -1 }); // Sort by newest first
 
-    // Filter by user eligibility
-    const user = await req.user.populate({
-      path: 'userDetailId',
-      populate: { path: 'city', select: 'name' }
-    });
-    
-    const userDetail = user.userDetailId;
-    if (!userDetail) {
-      return success(res, { cards: [] }, 'cards list fetched');
-    }
-
-    const eligibleCards = await filterEligibleCardsForUser(cards, userDetail);
+    const eligibleCards = await resolveEligibleCardsForRequest(cards, req.user);
 
     // Shuffle the eligible cards randomly using Fisher-Yates algorithm
     for (let i = eligibleCards.length - 1; i > 0; i--) {
@@ -261,28 +274,7 @@ const getFeaturedOfferCtrl = asyncHandler(async (req, res) => {
     return success(res, { offer: null }, 'No active offers available');
   }
 
-  let eligibleOffers = [];
-  if (req.user) {
-    const user = await req.user.populate({
-      path: 'userDetailId',
-      populate: { path: 'city', select: 'name' }
-    });
-    const userDetail = user?.userDetailId;
-    if (userDetail) {
-      eligibleOffers = await filterEligibleCardsForUser(cards, userDetail);
-    }
-  } else {
-    eligibleOffers = cards.filter((card) => {
-      const hasAgeTarget = (card.targetAgeMin !== null && card.targetAgeMin !== undefined && card.targetAgeMin > 0)
-        || (card.targetAgeMax !== null && card.targetAgeMax !== undefined && card.targetAgeMax > 0);
-      const hasCityTarget = Array.isArray(card.targetCities) && card.targetCities.length > 0;
-      const hasPositionTarget = Array.isArray(card.targetPositions) && card.targetPositions.length > 0;
-      return !hasAgeTarget && !hasCityTarget && !hasPositionTarget;
-    });
-    if (eligibleOffers.length === 0) {
-      eligibleOffers = cards;
-    }
-  }
+  const eligibleOffers = await resolveEligibleCardsForRequest(cards, req.user);
 
   if (eligibleOffers.length === 0) {
     return success(res, { offer: null }, 'No eligible offers found');
@@ -294,7 +286,7 @@ const getFeaturedOfferCtrl = asyncHandler(async (req, res) => {
 
   const selectedOffer = pool[Math.floor(Math.random() * pool.length)];
 
-  CardModel.updateOne({ _id: selectedOffer._id }, { $inc: { views: 1 } }).exec().catch(() => {});
+  CardModel.updateOne({ _id: selectedOffer._id }, { $inc: { adViews: 1 } }).exec().catch(() => {});
 
   return success(res, { offer: selectedOffer }, 'Featured offer fetched successfully');
 });

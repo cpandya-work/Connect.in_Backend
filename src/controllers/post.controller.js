@@ -1197,6 +1197,18 @@ const deletePost = asyncHandler(async (req, res) => {
   success(res, null, 'Post deleted successfully');
 });
 
+const resolvePostEmailUserInfo = (userDoc, fallbackName = 'User') => {
+  if (!userDoc) return null;
+  const detail = userDoc.userDetailId || {};
+  const id = userDoc._id ? userDoc._id.toString() : userDoc.toString();
+  const email = String(detail.email || userDoc.email || '').trim();
+  const name = detail.isBusinessProfile
+    ? (detail.businessName || detail.fullName || fallbackName)
+    : (detail.fullName || detail.businessName || fallbackName);
+  const askShareOptOut = detail.emailPreferences?.askShareNotifications === false;
+  return { id, email, name, askShareOptOut };
+};
+
 const addPostComment = asyncHandler(async (req, res) => {
   const { postId } = req.params;
   const { text } = req.body;
@@ -1238,41 +1250,40 @@ const addPostComment = asyncHandler(async (req, res) => {
     try {
       const postWithAuthor = await Post.findById(postId).populate({
         path: 'userId',
-        populate: { path: 'userDetailId', select: 'fullName email isBusinessProfile businessName' }
+        populate: { path: 'userDetailId', select: 'fullName email isBusinessProfile businessName emailPreferences' },
+        select: 'userDetailId email'
       });
 
-      if (postWithAuthor && postWithAuthor.userId) {
-        const questionAuthorId = postWithAuthor.userId._id ? postWithAuthor.userId._id.toString() : postWithAuthor.userId.toString();
-        const commenterId = userId.toString();
+      const authorInfo = resolvePostEmailUserInfo(postWithAuthor?.userId, 'User');
+      const commenterId = userId.toString();
 
-        if (questionAuthorId !== commenterId) {
-          const authorEmail = postWithAuthor.userId.userDetailId?.email || postWithAuthor.userId.email;
-          const authorName = postWithAuthor.userId.userDetailId?.isBusinessProfile
-            ? postWithAuthor.userId.userDetailId.businessName
-            : (postWithAuthor.userId.userDetailId?.fullName || 'User');
-
-          const commenterUser = await User.findById(userId).populate('userDetailId');
-          const commenterName = commenterUser?.userDetailId?.isBusinessProfile
-            ? commenterUser.userDetailId.businessName
-            : (commenterUser?.userDetailId?.fullName || 'A member');
-
-          console.log(`[AddComment Email Trigger] Question Author Email: "${authorEmail}", Author Name: "${authorName}", Commenter: "${commenterName}"`);
-
-          if (authorEmail) {
-            sendQuestionAnsweredEmail(
-              authorEmail,
-              authorName,
-              commenterName,
-              postWithAuthor.question || postWithAuthor.title || postWithAuthor.content,
-              text.trim(),
-              postId
-            ).catch(err => console.error('[AddComment Email Error] Failed:', err));
-          } else {
-            console.log(`[AddComment Email Skipped] Question author (${authorName}) does not have a valid email.`);
-          }
-        } else {
-          console.log(`[AddComment Email Skipped] Author commented on their own question.`);
+      if (authorInfo && authorInfo.id !== commenterId) {
+        if (authorInfo.askShareOptOut) {
+          console.log(`[AddComment Email Skipped] Author (${authorInfo.name}) opted out of Ask/Share notifications.`);
+          return;
         }
+        const commenterUser = await User.findById(userId).populate('userDetailId', 'fullName isBusinessProfile businessName');
+        const commenterInfo = resolvePostEmailUserInfo(commenterUser, 'A member');
+        const respondentName = commenterInfo?.name || 'A member';
+        const resolvedPostType = postWithAuthor.postType || postWithAuthor.targetSegments?.postType || 'ask';
+
+        console.log(`[AddComment Email Trigger] Post Author Email: "${authorInfo.email}", Author: "${authorInfo.name}", Type: "${resolvedPostType}", Respondent: "${respondentName}"`);
+
+        if (authorInfo.email) {
+          sendQuestionAnsweredEmail(
+            authorInfo.email,
+            authorInfo.name,
+            respondentName,
+            postWithAuthor.question || postWithAuthor.title || postWithAuthor.content,
+            text.trim(),
+            postId,
+            resolvedPostType
+          ).catch(err => console.error('[AddComment Email Error] Failed:', err));
+        } else {
+          console.log(`[AddComment Email Skipped] Post author (${authorInfo.name}) does not have a valid email.`);
+        }
+      } else if (authorInfo) {
+        console.log(`[AddComment Email Skipped] Author commented on their own post.`);
       }
     } catch (err) {
       console.error('[AddComment Email Error] Unexpected error:', err);
@@ -1366,44 +1377,59 @@ const replyPostComment = asyncHandler(async (req, res) => {
 
   setImmediate(async () => {
     try {
-      const postWithComment = await Post.findById(postId).populate({
-        path: 'comments.userId',
-        populate: { path: 'userDetailId', select: 'fullName email isBusinessProfile businessName' }
-      });
+      const postWithComment = await Post.findById(postId)
+        .populate({
+          path: 'userId',
+          populate: { path: 'userDetailId', select: 'fullName email isBusinessProfile businessName emailPreferences' },
+          select: 'userDetailId email'
+        })
+        .populate({
+          path: 'comments.userId',
+          populate: { path: 'userDetailId', select: 'fullName email isBusinessProfile businessName emailPreferences' },
+          select: 'userDetailId email'
+        });
 
       if (postWithComment) {
         const targetComment = postWithComment.comments.id(commentId);
-        if (targetComment && targetComment.userId) {
-          const commentAuthorId = targetComment.userId._id ? targetComment.userId._id.toString() : targetComment.userId.toString();
-          const replierId = userId.toString();
+        const replierId = userId.toString();
+        const replierUser = await User.findById(userId).populate('userDetailId', 'fullName isBusinessProfile businessName');
+        const replierName = resolvePostEmailUserInfo(replierUser, 'A member')?.name || 'A member';
 
-          if (commentAuthorId !== replierId) {
-            const authorEmail = targetComment.userId.userDetailId?.email || targetComment.userId.email;
-            const authorName = targetComment.userId.userDetailId?.isBusinessProfile
-              ? targetComment.userId.userDetailId.businessName
-              : (targetComment.userId.userDetailId?.fullName || 'User');
-
-            const replierUser = await User.findById(userId).populate('userDetailId');
-            const replierName = replierUser?.userDetailId?.isBusinessProfile
-              ? replierUser.userDetailId.businessName
-              : (replierUser?.userDetailId?.fullName || 'A member');
-
-            console.log(`[ReplyComment Email Trigger] Answer Author Email: "${authorEmail}", Author Name: "${authorName}", Replier: "${replierName}"`);
-
-            if (authorEmail) {
-              sendAnswerRepliedEmail(
-                authorEmail,
-                authorName,
-                replierName,
-                text.trim(),
-                postId
-              ).catch(err => console.error('[ReplyComment Email Error] Failed:', err));
-            } else {
-              console.log(`[ReplyComment Email Skipped] Answer author (${authorName}) does not have a valid email.`);
-            }
-          } else {
-            console.log(`[ReplyComment Email Skipped] Author replied to their own answer.`);
+        const commentAuthorInfo = resolvePostEmailUserInfo(targetComment?.userId, 'User');
+        if (commentAuthorInfo && commentAuthorInfo.id !== replierId) {
+          if (!commentAuthorInfo.askShareOptOut && commentAuthorInfo.email) {
+            console.log(`[ReplyComment Email Trigger] Answer Author Email: "${commentAuthorInfo.email}", Replier: "${replierName}"`);
+            sendAnswerRepliedEmail(
+              commentAuthorInfo.email,
+              commentAuthorInfo.name,
+              replierName,
+              text.trim(),
+              postId
+            ).catch(err => console.error('[ReplyComment Email Error] Failed:', err));
           }
+        }
+
+        // Also notify the original post author (X) if someone replies on their Ask/Share post
+        // (and X is neither the replier nor already notified as the comment author)
+        const postAuthorInfo = resolvePostEmailUserInfo(postWithComment.userId, 'User');
+        if (
+          postAuthorInfo &&
+          postAuthorInfo.id !== replierId &&
+          postAuthorInfo.id !== commentAuthorInfo?.id &&
+          !postAuthorInfo.askShareOptOut &&
+          postAuthorInfo.email
+        ) {
+          const resolvedPostType = postWithComment.postType || postWithComment.targetSegments?.postType || 'ask';
+          console.log(`[ReplyComment PostAuthor Email Trigger] Post Author Email: "${postAuthorInfo.email}", Type: "${resolvedPostType}", Replier: "${replierName}"`);
+          sendQuestionAnsweredEmail(
+            postAuthorInfo.email,
+            postAuthorInfo.name,
+            replierName,
+            postWithComment.question || postWithComment.title || postWithComment.content,
+            text.trim(),
+            postId,
+            resolvedPostType
+          ).catch(err => console.error('[ReplyComment PostAuthor Email Error] Failed:', err));
         }
       }
     } catch (err) {

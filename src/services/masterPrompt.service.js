@@ -87,16 +87,28 @@ function isMetroCityName(name = '') {
   return METRO_CITY_NAMES.some(m => m.toLowerCase() === lower);
 }
 
+const TRAILING_ICON_REGEX = /(?:\s*(?:[\u2190-\u2BFF\uFE00-\uFE0F\u200D\u20E3]|[\u{1F000}-\u{1FAFF}]|[\u{E0020}-\u{E007F}]))+$/u;
+
+function normalizeInterestLookupKey(value = '') {
+  return String(value || '')
+    .trim()
+    .replace(TRAILING_ICON_REGEX, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 /**
- * Resolve category-specific editorial instructions (exact match, case-insensitive match, or clean fallback).
+ * Resolve category-specific editorial instructions (exact match, case-insensitive match, icon-stripped match, or clean fallback).
  */
 function resolveInterestInstruction(category) {
   const target = String(category || '').trim();
   if (CONNECT_INTEREST_INSTRUCTIONS[target]) {
     return CONNECT_INTEREST_INSTRUCTIONS[target];
   }
+  const targetKey = normalizeInterestLookupKey(target);
   const foundKey = Object.keys(CONNECT_INTEREST_INSTRUCTIONS).find(
-    k => k.toLowerCase() === target.toLowerCase()
+    k => k.toLowerCase() === target.toLowerCase() || normalizeInterestLookupKey(k) === targetKey
   );
   if (foundKey) {
     return CONNECT_INTEREST_INSTRUCTIONS[foundKey];
@@ -219,7 +231,7 @@ ${cleanNotes || 'None'}
 PREVIOUS TOPICS TO AVOID:
 ${previousText}
 
-TASK: Create one original Connect.in article that follows all rules above. Start the very first line with the headline only (no "Headline:" prefix), then a blank line, then the article body.`;
+TASK: Create one original Connect.in article that follows all rules above. Start the very first line with a specific, engaging headline derived directly from the article's concrete news, trend, or core takeaway (6-14 words, no "Headline:" or "Subject:" prefix, no markdown asterisks). Do NOT use generic titles like "${cleanCategory} Insights for ${cleanCity}" or "${cleanCategory} Updates in ${cleanCity}", and never repeat a title from PREVIOUS TOPICS TO AVOID. Put a blank line after the headline, then the article body.`;
   }
 
   if (cleanType.toLowerCase() === 'industry') {
@@ -266,7 +278,7 @@ ${cleanNotes || 'None'}
 PREVIOUS TOPICS TO AVOID:
 ${previousText}
 
-TASK: Research and format verified matching vacancies into a useful Connect.in job-opportunities post. If live web search is unavailable, say that current vacancies cannot be verified. Start the very first line with the post headline only (no "Headline:" prefix), then a blank line, then the formatted post body.`;
+TASK: Research and format verified matching vacancies into a useful Connect.in job-opportunities post. If live web search is unavailable, say that current vacancies cannot be verified. Start the very first line with a specific Subject/headline summarized directly from the actual vacancies in your message (naming key roles, companies, or hiring highlights in ${cleanCity}, 6-13 words, no "Headline:" or "Subject:" prefix, no markdown asterisks). Do NOT use generic titles like "${cleanCategory} Job Opportunities in ${cleanCity}", "Job Posts in ${cleanCity}", or repeat any title in PREVIOUS TOPICS TO AVOID. Put a blank line after the headline, then the formatted post body.`;
   }
 
   throw new Error('contentType must be Interest or Industry.');
