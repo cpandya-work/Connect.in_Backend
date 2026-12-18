@@ -933,6 +933,18 @@ const renderOfferOfTheDayEmailHtml = (fullName, offer, customBodyTemplate, track
   `, trackingPixelUrl);
 };
 
+const formatEmailPostDate = (rawDate) => {
+  if (!rawDate) return '';
+  const dt = new Date(rawDate);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  });
+};
+
 const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate, trackingPixelUrl = '') => {
   let postsHtml = '';
   if (posts && posts.length > 0) {
@@ -946,15 +958,21 @@ const renderAskShareEmailHtml = (fullName, posts = [], customBodyTemplate, track
           const titleText = stripEmailMarkdown(rawTitle) || 'Ask & Share post';
           const truncatedTitle = titleText.length > 120 ? titleText.substring(0, 117) + '...' : titleText;
           const authorName = post.userId?.userDetailId?.fullName || post.userId?.userDetailId?.businessName || 'Community Member';
+          const formattedDate = formatEmailPostDate(post.createdAt || post.updatedAt);
           const postUrl = buildAskSharePostUrl(post?._id || post?.id || null);
 
           return `
             <tr>
               <td style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:14px 16px;">
-                <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
-                  ${typeBadge}
-                  <span style="font-size:12px;color:#64748B;">by <strong>${authorName}</strong></span>
-                </div>
+                <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:6px;">
+                  <tr>
+                    <td align="left" valign="middle">
+                      ${typeBadge}
+                      <span style="font-size:12px;color:#64748B;margin-left:6px;">by <strong>${authorName}</strong></span>
+                    </td>
+                    ${formattedDate ? `<td align="right" valign="middle" style="font-size:12px;color:#64748B;white-space:nowrap;">${formattedDate}</td>` : ''}
+                  </tr>
+                </table>
                 <a href="${postUrl}" style="color:#0F172A;font-size:14px;font-weight:600;line-height:1.4;text-decoration:none;display:block;margin-bottom:6px;">
                   ${truncatedTitle}
                 </a>

@@ -2712,6 +2712,8 @@ const getScheduledMailersSettingsCtrl = asyncHandler(async (req, res) => {
     },
     CITY_INDUSTRY_SNAPSHOT: {
       isEnabled: true,
+      onlyActiveUsers: false,
+      activeDays: 'all',
       subject: 'Weekly Network Snapshot: New Matches in your City & Industry 🌐',
       body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Weekly Network Snapshot 🌐</h2>
 <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
@@ -2722,6 +2724,8 @@ const getScheduledMailersSettingsCtrl = asyncHandler(async (req, res) => {
     },
     OFFER_OF_THE_DAY: {
       isEnabled: true,
+      onlyActiveUsers: false,
+      activeDays: 'all',
       subject: 'Offer of the Day! 🎁',
       body: `<h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Offer of the Day! 🎁</h2>
 <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">

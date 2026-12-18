@@ -78,7 +78,8 @@ function formatTime12h(time24 = '09:00') {
 function resolveRangeDates(range = '7d') {
   const istToday = getIstParts(new Date()).dateStr;
   let daysCount = null;
-  if (range === '7d') daysCount = 7;
+  if (range === 'today') daysCount = 1;
+  else if (range === '7d') daysCount = 7;
   else if (range === '14d') daysCount = 14;
   else if (range === '30d') daysCount = 30;
 
@@ -110,6 +111,8 @@ function buildScheduleAndNextRun(type, settingsMap) {
       schedule: `${activeCount} of ${ACTIVE_SCHEDULED_TYPES.length} Mailers Configured`,
       nextRun: anyActive ? 'Scheduled per mailer' : 'Paused',
       service: `Queue: ${emailsPerMinute} emails/min`,
+      emailsPerMinute,
+      sendingSpeed: `${emailsPerMinute} emails/min`,
       status: anyActive ? 'Active' : 'Paused',
       isPaused: !anyActive,
     };
@@ -181,6 +184,8 @@ function buildScheduleAndNextRun(type, settingsMap) {
     schedule: scheduleLabel,
     nextRun: nextRunLabel,
     service: `${days.length === 7 ? 'Daily' : 'Scheduled'} at ${formatTime12h(sendTime)}`,
+    emailsPerMinute,
+    sendingSpeed: `${emailsPerMinute} emails/min`,
     status: isPaused ? 'Paused' : 'Active',
     isPaused,
   };

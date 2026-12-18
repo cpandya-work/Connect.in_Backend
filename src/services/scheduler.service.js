@@ -74,6 +74,40 @@ function normalizeEmailsPerMinute(val) {
 let isQueueProcessing = false;
 
 /**
+ * Build a MongoDB time-window filter for User activity matching the Broadcast page options
+ * ('7', '15', '30', '45' days, or 'all').
+ */
+function buildActiveUserWindowFilter(activeDays) {
+  if (activeDays === 'all' || !activeDays) return null;
+  const daysNum = parseInt(activeDays, 10);
+  if (isNaN(daysNum) || daysNum <= 0) return null;
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - daysNum);
+  return {
+    $or: [
+      { lastActiveAt: { $gte: cutoff } },
+      { updatedAt: { $gte: cutoff } }
+    ]
+  };
+}
+
+/**
+ * Fetch the Set of active UserDetail IDs matching the selected active-user window.
+ */
+async function getActiveUserDetailIds(activeDays) {
+  const query = {
+    isActive: { $ne: false },
+    userDetailId: { $ne: null }
+  };
+  const timeFilter = buildActiveUserWindowFilter(activeDays);
+  if (timeFilter) {
+    Object.assign(query, timeFilter);
+  }
+  const activeUsers = await User.find(query).select('userDetailId').lean();
+  return new Set(activeUsers.map((u) => String(u.userDetailId)));
+}
+
+/**
  * Determine active (non-paused & enabled) mailer types from scheduled_mailers_settings.
  */
 async function getActiveUnpausedMailerTypes() {
@@ -147,6 +181,8 @@ const getMailerSetting = async (type) => {
       },
       CITY_INDUSTRY_SNAPSHOT: {
         isEnabled: true,
+        onlyActiveUsers: false,
+        activeDays: 'all',
         daysOfWeek: [0], // 0 = Sunday
         sendTime: '10:00',
         specificDate: null,
@@ -160,6 +196,8 @@ const getMailerSetting = async (type) => {
       },
       OFFER_OF_THE_DAY: {
         isEnabled: true,
+        onlyActiveUsers: false,
+        activeDays: 'all',
         daysOfWeek: [0, 1, 2, 3, 4, 5, 6], // Every day
         sendTime: '12:00',
         specificDate: null,
@@ -184,6 +222,8 @@ const getMailerSetting = async (type) => {
       },
       ASK_SHARE: {
         isEnabled: true,
+        onlyActiveUsers: false,
+        activeDays: 'all',
         daysOfWeek: [3], // 3 = Wednesday
         sendTime: '10:00',
         specificDate: null,
@@ -383,13 +423,18 @@ const scheduleCityIndustrySnapshots = async () => {
 
     // Fetch active users with completed city/industry fields & valid verified email
     // Exclude users who turned off 'peopleNearYou' email preference
-    const targetUsers = await UserDetail.find({
+    let targetUsers = await UserDetail.find({
       email: { $exists: true, $ne: null, $ne: '' },
       isEmailVerified: true,
       city: { $exists: true, $ne: null },
       industry: { $exists: true, $ne: null, $ne: '' },
       'emailPreferences.peopleNearYou': { $ne: false }
     }).select('_id email fullName city industry').lean();
+
+    if (setting.onlyActiveUsers) {
+      const activeDetailIds = await getActiveUserDetailIds(setting.activeDays);
+      targetUsers = targetUsers.filter((u) => activeDetailIds.has(String(u._id)));
+    }
 
     const total = targetUsers.length;
     console.log(`[Scheduler] Found ${total} target users for Snapshot mailer.`);
@@ -508,8 +553,15 @@ const scheduleOfferOfTheDay = async () => {
     // Select one active card randomly among the offers scheduled for today
     const offer = activeCards[Math.floor(Math.random() * activeCards.length)];
 
-    // Fetch the last 5000 registered users who are active
-    const users = await User.find({ isActive: true })
+    // Fetch the last 5000 registered users who are active (and within activeDays if onlyActiveUsers is enabled)
+    const userQuery = { isActive: true };
+    if (setting.onlyActiveUsers) {
+      const timeFilter = buildActiveUserWindowFilter(setting.activeDays);
+      if (timeFilter) {
+        Object.assign(userQuery, timeFilter);
+      }
+    }
+    const users = await User.find(userQuery)
       .sort({ createdAt: -1 })
       .limit(5000)
       .populate('userDetailId', 'email fullName isEmailVerified emailPreferences')
@@ -585,12 +637,17 @@ const scheduleAskShareMailers = async () => {
     const customBody = setting.body;
 
     // Fetch verified users with valid city who have not disabled Ask-Share notifications
-    const targetUsers = await UserDetail.find({
+    let targetUsers = await UserDetail.find({
       email: { $exists: true, $ne: null, $ne: '' },
       isEmailVerified: true,
       city: { $exists: true, $ne: null },
       'emailPreferences.askShareNotifications': { $ne: false }
     }).select('_id email fullName city').lean();
+
+    if (setting.onlyActiveUsers) {
+      const activeDetailIds = await getActiveUserDetailIds(setting.activeDays);
+      targetUsers = targetUsers.filter((u) => activeDetailIds.has(String(u._id)));
+    }
 
     const total = targetUsers.length;
     console.log(`[Scheduler] Found ${total} target users for Ask & Share mailer.`);
@@ -1022,6 +1079,8 @@ module.exports = {
   DAYTIME_SEND_END_HOUR_IST,
   isWithinDaytimeSendWindow,
   normalizeEmailsPerMinute,
+  buildActiveUserWindowFilter,
+  getActiveUserDetailIds,
   resolveScheduledOfferSubject,
   resolveSnapshotMatchDetails,
   getMailerSetting,
