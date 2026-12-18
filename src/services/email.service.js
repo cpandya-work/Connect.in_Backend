@@ -390,6 +390,31 @@ const sendConnectionAcceptedEmail = async (senderEmail, senderName, accepterName
   await sendEmail(senderEmail, subject, html);
 };
 
+const sendFastConnectConnectedEmail = async (receiverEmail, receiverName, connectorName) => {
+  const subject = `${connectorName} connected with you on Connect`;
+  const html = baseTemplate(`
+    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">New Connection! 🎉</h2>
+    <p style="margin:0 0 20px;color:#495057;font-size:15px;line-height:1.7;">
+      Hi <strong>${receiverName}</strong>,<br/>
+      <strong>${connectorName}</strong> connected with you on Connect India via Fast Connect.
+      You can now chat with each other directly on Connect India.
+    </p>
+
+    <table width="100%" cellpadding="0" cellspacing="0" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;margin-bottom:8px;">
+      <tr>
+        <td style="padding:18px 24px;">
+          <p style="margin:0;color:#1e40af;font-size:14px;line-height:1.6;">
+            💬 Start a conversation — a simple "Hi" goes a long way!
+          </p>
+        </td>
+      </tr>
+    </table>
+
+    ${ctaButton(`${APP_URL}/chat`, 'Start Chatting →')}
+  `);
+  await sendEmail(receiverEmail, subject, html);
+};
+
 // ─── 4. Incoming Like ────────────────────────────────────────────────────────
 
 const sendIncomingLikeEmail = async (likedUserEmail, likedUserName, likerName) => {
@@ -1074,6 +1099,7 @@ module.exports = {
   sendEmailOtpCode,
   sendConnectionRequestEmail,
   sendConnectionAcceptedEmail,
+  sendFastConnectConnectedEmail,
   sendIncomingLikeEmail,
   sendBroadcastOfferEmail,
   sendNewPostEmail,

@@ -10,6 +10,7 @@ const Industry = require('../models/Industry.model');
 const Company = require('../models/Company.model');
 const Position = require('../models/Position.model');
 const { deleteFromCloudinary } = require('../utils/cloudinary');
+const { acceptAllPendingIncomingRequests } = require('./connection.service');
 
 const getPublicProfile = async (userId, loggedInUserId) => {
   if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
@@ -161,6 +162,7 @@ const updateProfile = async (userId, updates, files) => {
   if (!user || !user.userDetailId) throw new Error('Profile not found');
 
   const detail = user.userDetailId;
+  const wasFastConnectEnabled = Boolean(detail.fastConnect);
   const payload = { ...updates };
   const unsetFields = {};
 
@@ -250,6 +252,11 @@ const updateProfile = async (userId, updates, files) => {
     new: true,
     runValidators: false,
   });
+
+  // When a user enables Fast Connect, automatically connect all pending incoming requests
+  if (payload.fastConnect === true && !wasFastConnectEnabled) {
+    await acceptAllPendingIncomingRequests(userId);
+  }
 
   return {
     phoneNumber: user.phoneNumber,

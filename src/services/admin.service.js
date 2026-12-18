@@ -2783,6 +2783,8 @@ module.exports = {
   approveBusiness,
   rejectBusiness,
   unverifyBouncedEmails,
+  updateLastActiveFromOpens,
+  parseOpensCsvDate,
   getStageIncompleteUserMobiles,
   getStageIncompleteCounts,
   getIncompleteProfileEmailCount,
@@ -2897,6 +2899,147 @@ async function unverifyBouncedEmails(emails = []) {
     matchedDbEmailsCount,
     alreadyUnverifiedCount,
     notFoundCount
+  };
+}
+
+/**
+ * Parse a date string from Opens CSV column B (e.g. "15-12-2026 22:55" in IST, or ISO).
+ * @param {string|Date} raw
+ * @returns {Date|null}
+ */
+function parseOpensCsvDate(raw) {
+  if (!raw) return null;
+  if (raw instanceof Date) {
+    return isNaN(raw.getTime()) ? null : raw;
+  }
+  const str = String(raw).replace(/\0/g, '').trim();
+  if (!str) return null;
+
+  // Match DD-MM-YYYY or DD/MM/YYYY with optional HH:mm(:ss)
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10);
+    const year = parseInt(dmyMatch[3], 10);
+    const hour = dmyMatch[4] !== undefined ? parseInt(dmyMatch[4], 10) : 0;
+    const minute = dmyMatch[5] !== undefined ? parseInt(dmyMatch[5], 10) : 0;
+    const second = dmyMatch[6] !== undefined ? parseInt(dmyMatch[6], 10) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      return null;
+    }
+    // Interpret CSV timestamp as IST (+05:30)
+    const utcMs = Date.UTC(year, month - 1, day, hour, minute, second) - (330 * 60 * 1000);
+    const parsed = new Date(utcMs);
+    return isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  const fallback = new Date(str);
+  return isNaN(fallback.getTime()) ? null : fallback;
+}
+
+/**
+ * Update User.lastActiveAt from Opens CSV entries ({ email, lastActiveAt }),
+ * only when the user's current lastActiveAt is missing or older than the uploaded date.
+ * @param {Array<{ email: string, lastActiveAt: string|Date }>} entries
+ * @returns {Promise<Object>}
+ */
+async function updateLastActiveFromOpens(entries = []) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return {
+      updatedCount: 0,
+      totalProvided: 0,
+      uniqueEmailsCount: 0,
+      matchedDbEmailsCount: 0,
+      alreadyNewerOrEqualCount: 0,
+      notFoundCount: 0,
+    };
+  }
+
+  const emailPattern = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+  const latestByEmail = new Map();
+
+  for (const item of entries) {
+    if (!item || typeof item.email !== 'string') continue;
+    const email = item.email.replace(/\0/g, '').trim().toLowerCase();
+    if (!emailPattern.test(email)) continue;
+
+    const parsedDate = parseOpensCsvDate(item.lastActiveAt || item.date);
+    if (!parsedDate) continue;
+
+    const existing = latestByEmail.get(email);
+    if (!existing || parsedDate.getTime() > existing.getTime()) {
+      latestByEmail.set(email, parsedDate);
+    }
+  }
+
+  if (latestByEmail.size === 0) {
+    return {
+      updatedCount: 0,
+      totalProvided: entries.length,
+      uniqueEmailsCount: 0,
+      matchedDbEmailsCount: 0,
+      alreadyNewerOrEqualCount: 0,
+      notFoundCount: 0,
+    };
+  }
+
+  const uniqueEmails = Array.from(latestByEmail.keys());
+  const BATCH_SIZE = 500;
+  const matchedDetails = [];
+
+  for (let i = 0; i < uniqueEmails.length; i += BATCH_SIZE) {
+    const slice = uniqueEmails.slice(i, i + BATCH_SIZE);
+    const regexes = slice.map((e) => new RegExp(`^${e.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i'));
+    const docs = await UserDetail.find({ email: { $in: regexes } }).select('_id email').lean();
+    matchedDetails.push(...docs);
+  }
+
+  const matchedEmailSet = new Set();
+  const detailOps = [];
+
+  for (const doc of matchedDetails) {
+    const lowerEmail = String(doc.email || '').trim().toLowerCase();
+    const uploadedDate = latestByEmail.get(lowerEmail);
+    if (!uploadedDate) continue;
+    matchedEmailSet.add(lowerEmail);
+    detailOps.push({
+      updateMany: {
+        filter: {
+          userDetailId: doc._id,
+          $or: [
+            { lastActiveAt: { $exists: false } },
+            { lastActiveAt: null },
+            { lastActiveAt: { $lt: uploadedDate } },
+          ],
+        },
+        update: {
+          $set: { lastActiveAt: uploadedDate },
+        },
+      },
+    });
+  }
+
+  let updatedCount = 0;
+  let matchedUsersCount = 0;
+  for (let i = 0; i < detailOps.length; i += BATCH_SIZE) {
+    const slice = detailOps.slice(i, i + BATCH_SIZE);
+    const bulkRes = await User.bulkWrite(slice, { ordered: false });
+    updatedCount += bulkRes?.modifiedCount || 0;
+    matchedUsersCount += bulkRes?.matchedCount || 0;
+  }
+
+  const matchedDbEmailsCount = matchedEmailSet.size;
+  const notFoundCount = Math.max(0, uniqueEmails.length - matchedDbEmailsCount);
+  const alreadyNewerOrEqualCount = Math.max(0, matchedDbEmailsCount - updatedCount);
+
+  return {
+    updatedCount,
+    totalProvided: entries.length,
+    uniqueEmailsCount: uniqueEmails.length,
+    matchedDbEmailsCount,
+    matchedUsersCount,
+    alreadyNewerOrEqualCount,
+    notFoundCount,
   };
 }
 

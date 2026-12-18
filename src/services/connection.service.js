@@ -6,7 +6,7 @@ const User = require('../models/User.model');
 const UserDetail = require('../models/UserDetail.model');
 const City = require('../models/City.model');
 const { sendLikeNotification, sendConnectionRequestNotification, sendConnectionAcceptedNotification } = require('./notification.service');
-const { sendConnectionRequestEmail, sendConnectionAcceptedEmail, sendIncomingLikeEmail } = require('./email.service');
+const { sendConnectionRequestEmail, sendConnectionAcceptedEmail, sendFastConnectConnectedEmail, sendIncomingLikeEmail } = require('./email.service');
 const { sendConnectionRequestSms, sendConnectionAcceptedSms, sendProfileLikedSms } = require('./sms.service');
 
 const likeUser = async (userId, likedUserId) => {
@@ -148,6 +148,41 @@ const clearPendingRequestsBetweenUsers = (userAId, userBId) =>
     ],
   });
 
+const getUserDisplayName = (userDoc) =>
+  (userDoc?.userDetailId?.isBusinessProfile
+    ? userDoc.userDetailId.businessName
+    : userDoc?.userDetailId?.fullName) || 'Member';
+
+const getUserDisplayImage = (userDoc) =>
+  userDoc?.userDetailId?.isBusinessProfile
+    ? userDoc.userDetailId.businessLogo
+    : userDoc?.userDetailId?.profileImage;
+
+const notifyConnectionAccepted = ({ accepter, accepterId, originalSender, senderId }) => {
+  const accepterName = getUserDisplayName(accepter);
+  const accepterImage = getUserDisplayImage(accepter);
+  const senderName = getUserDisplayName(originalSender);
+
+  sendConnectionAcceptedNotification(senderId, accepterName, accepterId, accepterImage)
+    .catch(console.error);
+
+  if (originalSender?.userDetailId?.email) {
+    sendConnectionAcceptedEmail(
+      originalSender.userDetailId.email,
+      senderName,
+      accepterName
+    ).catch(console.error);
+  }
+
+  if (originalSender?.phoneNumber) {
+    sendConnectionAcceptedSms(
+      originalSender.phoneNumber,
+      senderName,
+      accepterName
+    ).catch(console.error);
+  }
+};
+
 const sendConnectionRequest = async (senderId, receiverId) => {
   if (String(senderId) === String(receiverId)) {
     throw new Error('Cannot connect with yourself');
@@ -183,17 +218,15 @@ const sendConnectionRequest = async (senderId, receiverId) => {
       connection2Id: receiverId,
     });
 
-    const senderName = sender?.userDetailId?.isBusinessProfile ? sender.userDetailId.businessName : sender?.userDetailId?.fullName;
-    const receiverName = receiver?.userDetailId?.isBusinessProfile ? receiver.userDetailId.businessName : receiver?.userDetailId?.fullName;
-    const receiverImage = receiver?.userDetailId?.isBusinessProfile ? receiver.userDetailId.businessLogo : receiver?.userDetailId?.profileImage;
+    const senderName = getUserDisplayName(sender);
+    const receiverName = getUserDisplayName(receiver);
+    const receiverImage = getUserDisplayImage(receiver);
 
-    // Send push notification + email that connection is accepted (non-blocking) to the sender
-    if (receiverName) {
-      sendConnectionAcceptedNotification(senderId, receiverName, receiverId, receiverImage)
-        .catch(console.error);
-    }
+    // Send push notification + email that connection is accepted (non-blocking) to both A (sender) and B (receiver)
+    sendConnectionAcceptedNotification(senderId, receiverName, receiverId, receiverImage)
+      .catch(console.error);
 
-    if (sender?.userDetailId?.email && senderName && receiverName) {
+    if (sender?.userDetailId?.email) {
       sendConnectionAcceptedEmail(
         sender.userDetailId.email,
         senderName,
@@ -201,7 +234,15 @@ const sendConnectionRequest = async (senderId, receiverId) => {
       ).catch(console.error);
     }
 
-    if (sender?.phoneNumber && senderName && receiverName) {
+    if (receiver?.userDetailId?.email) {
+      sendFastConnectConnectedEmail(
+        receiver.userDetailId.email,
+        receiverName,
+        senderName
+      ).catch(console.error);
+    }
+
+    if (sender?.phoneNumber) {
       sendConnectionAcceptedSms(
         sender.phoneNumber,
         senderName,
@@ -219,16 +260,14 @@ const sendConnectionRequest = async (senderId, receiverId) => {
 
   const request = await UserRequests.create({ senderId, receiverId });
 
-  const senderName = sender?.userDetailId?.isBusinessProfile ? sender.userDetailId.businessName : sender?.userDetailId?.fullName;
-  const senderImage = sender?.userDetailId?.isBusinessProfile ? sender.userDetailId.businessLogo : sender?.userDetailId?.profileImage;
-  const receiverName = receiver?.userDetailId?.isBusinessProfile ? receiver.userDetailId.businessName : receiver?.userDetailId?.fullName;
+  const senderName = getUserDisplayName(sender);
+  const senderImage = getUserDisplayImage(sender);
+  const receiverName = getUserDisplayName(receiver);
 
-  if (senderName) {
-    sendConnectionRequestNotification(receiverId, senderName, senderId, senderImage)
-      .catch(console.error);
-  }
+  sendConnectionRequestNotification(receiverId, senderName, senderId, senderImage)
+    .catch(console.error);
 
-  if (receiver?.userDetailId?.email && receiverName && senderName) {
+  if (receiver?.userDetailId?.email) {
     sendConnectionRequestEmail(
       receiver.userDetailId.email,
       receiverName,
@@ -236,7 +275,7 @@ const sendConnectionRequest = async (senderId, receiverId) => {
     ).catch(console.error);
   }
 
-  if (receiver?.phoneNumber && receiverName && senderName) {
+  if (receiver?.phoneNumber) {
     sendConnectionRequestSms(
       receiver.phoneNumber,
       receiverName,
@@ -420,34 +459,66 @@ const acceptRequest = async (requestId, receiverId) => {
     User.findById(request.senderId).populate('userDetailId'),
   ]);
 
-  const accepterName = accepter?.userDetailId?.isBusinessProfile ? accepter.userDetailId.businessName : accepter?.userDetailId?.fullName;
-  const accepterImage = accepter?.userDetailId?.isBusinessProfile ? accepter.userDetailId.businessLogo : accepter?.userDetailId?.profileImage;
-  const senderName = originalSender?.userDetailId?.isBusinessProfile ? originalSender.userDetailId.businessName : originalSender?.userDetailId?.fullName;
-
-  if (accepterName) {
-    sendConnectionAcceptedNotification(request.senderId, accepterName, receiverId, accepterImage)
-      .catch(console.error);
-  }
-
-  if (originalSender?.userDetailId?.email && senderName && accepterName) {
-    sendConnectionAcceptedEmail(
-      originalSender.userDetailId.email,
-      senderName,
-      accepterName
-    ).catch(console.error);
-  }
-  
-  if (originalSender?.phoneNumber && senderName && accepterName) {
-    sendConnectionAcceptedSms(
-      originalSender.phoneNumber,
-      senderName,
-      accepterName
-    ).catch(console.error);
-  }
+  notifyConnectionAccepted({
+    accepter,
+    accepterId: receiverId,
+    originalSender,
+    senderId: request.senderId,
+  });
 
   await UserRequests.deleteOne({ _id: requestId });
 
   return { success: true };
+};
+
+const acceptAllPendingIncomingRequests = async (receiverId) => {
+  const pendingRequests = await UserRequests.find({
+    receiverId,
+    status: 'pending',
+  }).lean();
+
+  if (pendingRequests.length === 0) {
+    return { acceptedCount: 0 };
+  }
+
+  const senderIds = Array.from(new Set(pendingRequests.map((r) => String(r.senderId))));
+  const [accepter, senders] = await Promise.all([
+    User.findById(receiverId).populate('userDetailId'),
+    User.find({ _id: { $in: senderIds } }).populate('userDetailId'),
+  ]);
+  const senderMap = new Map(senders.map((s) => [String(s._id), s]));
+
+  let acceptedCount = 0;
+  for (const senderIdStr of senderIds) {
+    const existingConnection = await UserConnections.findOne({
+      $or: [
+        { connection1Id: senderIdStr, connection2Id: receiverId },
+        { connection1Id: receiverId, connection2Id: senderIdStr },
+      ],
+    });
+
+    await clearPendingRequestsBetweenUsers(senderIdStr, receiverId);
+
+    if (!existingConnection) {
+      await UserConnections.create({
+        connection1Id: senderIdStr,
+        connection2Id: receiverId,
+      });
+      acceptedCount++;
+
+      const originalSender = senderMap.get(senderIdStr);
+      if (originalSender) {
+        notifyConnectionAccepted({
+          accepter,
+          accepterId: receiverId,
+          originalSender,
+          senderId: originalSender._id,
+        });
+      }
+    }
+  }
+
+  return { acceptedCount };
 };
 
 const rejectRequest = async (requestId, receiverId) => {
@@ -675,6 +746,7 @@ module.exports = {
   getReceivedRequests,
   getActiveConnections,
   acceptRequest,
+  acceptAllPendingIncomingRequests,
   rejectRequest,
   removeConnection,
   skipUser,

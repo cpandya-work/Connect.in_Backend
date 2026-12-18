@@ -81,6 +81,7 @@ const {
   approveBusiness,
   rejectBusiness,
   unverifyBouncedEmails,
+  updateLastActiveFromOpens,
   getStageIncompleteUserMobiles,
   getStageIncompleteCounts,
   getIncompleteProfileEmailCount,
@@ -2918,6 +2919,36 @@ const unverifyBouncedEmailsCtrl = asyncHandler(async (req, res) => {
   success(res, result, msg);
 });
 
+/**
+ * Update users' lastActiveAt from uploaded Opens CSV entries
+ * Body: { entries: [{ email, lastActiveAt }] }
+ */
+const uploadOpensCsvCtrl = asyncHandler(async (req, res) => {
+  const { entries } = req.body;
+  if (!entries || !Array.isArray(entries) || entries.length === 0) {
+    return res.status(400).json({ success: false, message: 'Entries array is required' });
+  }
+
+  const result = await updateLastActiveFromOpens(entries);
+
+  const messageDetails = [];
+  if (result.updatedCount > 0) {
+    messageDetails.push(`Updated last active date for ${result.updatedCount} user(s)`);
+  }
+  if (result.alreadyNewerOrEqualCount > 0) {
+    messageDetails.push(`${result.alreadyNewerOrEqualCount} already had a newer or equal active date`);
+  }
+  if (result.notFoundCount > 0) {
+    messageDetails.push(`${result.notFoundCount} not registered in database`);
+  }
+
+  const msg = messageDetails.length > 0
+    ? messageDetails.join(', ') + '.'
+    : 'No valid entries processed.';
+
+  success(res, result, msg);
+});
+
 const SharePrompt = require('../models/SharePrompt.model');
 const {
   VALID_CONTENT_MODES,
@@ -3235,6 +3266,7 @@ module.exports = {
   rejectBusinessCtrl,
   updateBusinessNameCtrl,
   unverifyBouncedEmailsCtrl,
+  uploadOpensCsvCtrl,
   downloadStageIncompleteProfilesCSVCtrl,
   getStageIncompleteCountsCtrl,
   getIncompleteProfileEmailCountCtrl,
