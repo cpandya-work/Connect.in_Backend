@@ -2813,6 +2813,46 @@ const {
   exportSentMailerLogsCsv,
 } = require('../services/mailerAnalytics.service');
 
+// GET /api/admin/scheduled-mailers/target-count
+const getScheduledMailerTargetCountCtrl = asyncHandler(async (req, res) => {
+  const { getScheduledMailerTargetCount, resolveEffectiveActiveDays } = require('../services/scheduler.service');
+  const { type } = req.query;
+  if (!type) {
+    return res.status(400).json({ success: false, message: 'Mailer type is required' });
+  }
+
+  let onlyActiveUsers;
+  if (req.query.onlyActiveUsers !== undefined) {
+    onlyActiveUsers = String(req.query.onlyActiveUsers) === 'true';
+  }
+  let activeDays = req.query.activeDays;
+
+  if (onlyActiveUsers === undefined || activeDays === undefined) {
+    const settingDoc = await Setting.findOne({ key: 'scheduled_mailers_settings' }).lean();
+    const typeSetting = settingDoc?.value?.[type] || {};
+    if (onlyActiveUsers === undefined) {
+      onlyActiveUsers = Boolean(typeSetting.onlyActiveUsers);
+    }
+    if (activeDays === undefined) {
+      activeDays = typeSetting.activeDays || 'all';
+    }
+  }
+
+  const effectiveActiveDays = resolveEffectiveActiveDays(onlyActiveUsers, activeDays);
+  const count = await getScheduledMailerTargetCount({
+    type,
+    onlyActiveUsers,
+    activeDays: effectiveActiveDays,
+  });
+
+  success(res, {
+    type,
+    onlyActiveUsers,
+    activeDays: effectiveActiveDays,
+    count,
+  }, 'Scheduled mailer target user count retrieved successfully');
+});
+
 // GET /api/admin/scheduled-mailers/analytics
 const getMailerAnalyticsCtrl = asyncHandler(async (req, res) => {
   const { type = 'ALL', range = '7d' } = req.query;
@@ -3282,6 +3322,7 @@ module.exports = {
   triggerSingleSharePromptCtrl,
   triggerDailySharePromptsCtrl,
   getMailerAnalyticsCtrl,
+  getScheduledMailerTargetCountCtrl,
   pauseScheduledMailersCtrl,
   resumeScheduledMailersCtrl,
   clearScheduledMailerQueueCtrl,

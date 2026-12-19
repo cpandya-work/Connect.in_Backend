@@ -107,6 +107,7 @@ const {
   triggerSundayCronCtrl,
   triggerProcessQueueCtrl,
   getMailerAnalyticsCtrl,
+  getScheduledMailerTargetCountCtrl,
   pauseScheduledMailersCtrl,
   resumeScheduledMailersCtrl,
   clearScheduledMailerQueueCtrl,
@@ -403,6 +404,7 @@ router.put('/scheduled-mailers/settings', updateScheduledMailersSettingsCtrl);
 router.post('/scheduled-mailers/trigger-sunday', triggerSundayCronCtrl);
 router.post('/scheduled-mailers/process-queue', triggerProcessQueueCtrl);
 router.get('/scheduled-mailers/analytics', getMailerAnalyticsCtrl);
+router.get('/scheduled-mailers/target-count', getScheduledMailerTargetCountCtrl);
 router.post('/scheduled-mailers/pause', pauseScheduledMailersCtrl);
 router.post('/scheduled-mailers/resume', resumeScheduledMailersCtrl);
 router.post('/scheduled-mailers/clear-queue', clearScheduledMailerQueueCtrl);

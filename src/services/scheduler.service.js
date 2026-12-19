@@ -91,6 +91,12 @@ function buildActiveUserWindowFilter(activeDays) {
   };
 }
 
+function resolveEffectiveActiveDays(onlyActiveUsers, activeDays) {
+  if (!onlyActiveUsers) return 'all';
+  if (!activeDays || activeDays === 'all') return '30';
+  return String(activeDays);
+}
+
 /**
  * Fetch the Set of active UserDetail IDs matching the selected active-user window.
  */
@@ -105,6 +111,72 @@ async function getActiveUserDetailIds(activeDays) {
   }
   const activeUsers = await User.find(query).select('userDetailId').lean();
   return new Set(activeUsers.map((u) => String(u.userDetailId)));
+}
+
+/**
+ * Count eligible target users for a given scheduled mailer type and audience filter.
+ */
+async function getScheduledMailerTargetCount({ type, onlyActiveUsers = false, activeDays = 'all' }) {
+  const effectiveDays = resolveEffectiveActiveDays(onlyActiveUsers, activeDays);
+
+  if (type === 'CITY_INDUSTRY_SNAPSHOT') {
+    const query = {
+      email: { $exists: true, $ne: null, $ne: '' },
+      isEmailVerified: true,
+      city: { $exists: true, $ne: null },
+      industry: { $exists: true, $ne: null, $ne: '' },
+      'emailPreferences.peopleNearYou': { $ne: false },
+    };
+    if (!onlyActiveUsers) {
+      return UserDetail.countDocuments(query);
+    }
+    const activeDetailIds = await getActiveUserDetailIds(effectiveDays);
+    if (activeDetailIds.size === 0) return 0;
+    return UserDetail.countDocuments({
+      ...query,
+      _id: { $in: Array.from(activeDetailIds) },
+    });
+  }
+
+  if (type === 'OFFER_OF_THE_DAY') {
+    const userQuery = { isActive: true };
+    if (onlyActiveUsers) {
+      const timeFilter = buildActiveUserWindowFilter(effectiveDays);
+      if (timeFilter) {
+        Object.assign(userQuery, timeFilter);
+      }
+    }
+    const users = await User.find(userQuery)
+      .sort({ createdAt: -1 })
+      .limit(5000)
+      .populate('userDetailId', 'email isEmailVerified emailPreferences')
+      .lean();
+
+    return users
+      .map((u) => u.userDetailId)
+      .filter((ud) => ud && ud.email && ud.isEmailVerified === true && ud.emailPreferences?.recommendedOffers !== false)
+      .length;
+  }
+
+  if (type === 'ASK_SHARE') {
+    const query = {
+      email: { $exists: true, $ne: null, $ne: '' },
+      isEmailVerified: true,
+      city: { $exists: true, $ne: null },
+      'emailPreferences.askShareNotifications': { $ne: false },
+    };
+    if (!onlyActiveUsers) {
+      return UserDetail.countDocuments(query);
+    }
+    const activeDetailIds = await getActiveUserDetailIds(effectiveDays);
+    if (activeDetailIds.size === 0) return 0;
+    return UserDetail.countDocuments({
+      ...query,
+      _id: { $in: Array.from(activeDetailIds) },
+    });
+  }
+
+  return 0;
 }
 
 /**
@@ -432,7 +504,8 @@ const scheduleCityIndustrySnapshots = async () => {
     }).select('_id email fullName city industry').lean();
 
     if (setting.onlyActiveUsers) {
-      const activeDetailIds = await getActiveUserDetailIds(setting.activeDays);
+      const effectiveDays = resolveEffectiveActiveDays(true, setting.activeDays);
+      const activeDetailIds = await getActiveUserDetailIds(effectiveDays);
       targetUsers = targetUsers.filter((u) => activeDetailIds.has(String(u._id)));
     }
 
@@ -556,7 +629,8 @@ const scheduleOfferOfTheDay = async () => {
     // Fetch the last 5000 registered users who are active (and within activeDays if onlyActiveUsers is enabled)
     const userQuery = { isActive: true };
     if (setting.onlyActiveUsers) {
-      const timeFilter = buildActiveUserWindowFilter(setting.activeDays);
+      const effectiveDays = resolveEffectiveActiveDays(true, setting.activeDays);
+      const timeFilter = buildActiveUserWindowFilter(effectiveDays);
       if (timeFilter) {
         Object.assign(userQuery, timeFilter);
       }
@@ -645,7 +719,8 @@ const scheduleAskShareMailers = async () => {
     }).select('_id email fullName city').lean();
 
     if (setting.onlyActiveUsers) {
-      const activeDetailIds = await getActiveUserDetailIds(setting.activeDays);
+      const effectiveDays = resolveEffectiveActiveDays(true, setting.activeDays);
+      const activeDetailIds = await getActiveUserDetailIds(effectiveDays);
       targetUsers = targetUsers.filter((u) => activeDetailIds.has(String(u._id)));
     }
 
@@ -1080,7 +1155,9 @@ module.exports = {
   isWithinDaytimeSendWindow,
   normalizeEmailsPerMinute,
   buildActiveUserWindowFilter,
+  resolveEffectiveActiveDays,
   getActiveUserDetailIds,
+  getScheduledMailerTargetCount,
   resolveScheduledOfferSubject,
   resolveSnapshotMatchDetails,
   getMailerSetting,
