@@ -258,6 +258,14 @@ const updateProfile = async (userId, updates, files) => {
     await acceptAllPendingIncomingRequests(userId);
   }
 
+  // Trigger Ask AI Auto-Connect rules asynchronously for this updated/completed profile
+  setImmediate(() => {
+    const { processAutoConnectForCandidate } = require('./askAiAutoConnect.service');
+    processAutoConnectForCandidate(userId).catch((err) => {
+      console.error('[AskAI AutoConnect] Background trigger error:', err.message);
+    });
+  });
+
   return {
     phoneNumber: user.phoneNumber,
     email: updatedDetail.email,

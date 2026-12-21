@@ -677,11 +677,297 @@ async function generateShareSubjectFromMessage(content, { category = '', city = 
   return parts.length > 0 ? parts.join(' Highlights — ') : 'Community Update';
 }
 
+const STOP_WORDS = new Set([
+  'find', 'looking', 'for', 'need', 'want', 'in', 'at', 'on', 'with', 'the', 'a', 'an',
+  'and', 'or', 'to', 'of', 'my', 'me', 'near', 'who', 'can', 'help', 'best', 'top',
+  'good', 'people', 'person', 'professionals', 'professional', 'experts', 'expert',
+  'someone', 'anyone', 'partners', 'partner', 'business', 'businesses'
+]);
+
+const QUERY_SYNONYMS = {
+  ca: ['chartered accountant', 'accountant', 'accounting', 'tax', 'taxation', 'audit', 'finance'],
+  it: ['information technology', 'software', 'tech', 'developer', 'engineering'],
+  seo: ['search engine optimization', 'digital marketing', 'marketing'],
+  marketing: ['digital marketing', 'branding', 'growth', 'seo', 'social media'],
+  developer: ['developers', 'software', 'web', 'frontend', 'backend', 'full stack', 'engineer'],
+  developers: ['developer', 'software', 'web', 'frontend', 'backend', 'full stack', 'engineer'],
+  startup: ['startups', 'founder', 'entrepreneur', 'saas'],
+  founders: ['founder', 'startup', 'ceo', 'entrepreneur'],
+};
+
+async function extractAskAiQueryIntent(queryText, userCityName = '') {
+  const cleanQuery = (queryText || '').trim();
+  const qLower = cleanQuery.toLowerCase();
+  const wantsNearMe = /\bnear\s+me\b/i.test(cleanQuery);
+
+  const rawTokens = qLower
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+
+  const expandedKeywords = new Set(rawTokens);
+  rawTokens.forEach((tok) => {
+    if (QUERY_SYNONYMS[tok]) {
+      QUERY_SYNONYMS[tok].forEach((syn) => expandedKeywords.add(syn));
+    }
+  });
+
+  let aiCity = wantsNearMe ? userCityName : '';
+  let aiKeywords = [];
+
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (apiKey && apiKey.startsWith('sk-') && cleanQuery.length > 0) {
+    try {
+      const response = await axios.post(
+        'https://api.openai.com/v1/chat/completions',
+        {
+          model: 'gpt-4o-mini',
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Extract search intent from a networking query on Connect.in. Return ONLY valid JSON with keys: "keywords" (array of 2-8 lowercase role/skill/industry terms and synonyms) and "city" (lowercase city name string or null). If query says "near me", set city to null.'
+            },
+            { role: 'user', content: cleanQuery }
+          ],
+          max_tokens: 150,
+          temperature: 0.2
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 5000
+        }
+      );
+
+      const content = response.data?.choices?.[0]?.message?.content?.trim();
+      if (content) {
+        const jsonMatch = content.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          if (Array.isArray(parsed.keywords)) {
+            aiKeywords = parsed.keywords.map((k) => String(k).toLowerCase().trim()).filter(Boolean);
+          }
+          if (parsed.city && typeof parsed.city === 'string') {
+            aiCity = parsed.city.toLowerCase().trim();
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Ask AI intent extraction fallback:', err.message);
+    }
+  }
+
+  aiKeywords.forEach((k) => expandedKeywords.add(k));
+
+  return {
+    keywords: Array.from(expandedKeywords),
+    rawTokens,
+    targetCity: (aiCity || (wantsNearMe ? userCityName : '')).toLowerCase().trim(),
+  };
+}
+
+/**
+ * Filter and rank candidates using a natural-language Ask AI query (capped to Top 10).
+ */
+async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candidates = [], limit = 10) {
+  if (!candidates || candidates.length === 0) return [];
+  const cleanQuery = (queryText || '').trim();
+  if (!cleanQuery) {
+    return rankProfilesByAiProfileMatch(loggedInUserDetail, candidates).slice(0, limit);
+  }
+
+  const userCityName = (
+    loggedInUserDetail?.city?.name ||
+    (typeof loggedInUserDetail?.city === 'string' ? loggedInUserDetail.city : '') ||
+    ''
+  ).toLowerCase().trim();
+
+  const intent = await extractAskAiQueryIntent(cleanQuery, userCityName);
+  const { keywords, rawTokens, targetCity } = intent;
+
+  const scored = candidates.map((profile) => {
+    const cityName = (profile.cityName || profile.city?.name || (typeof profile.city === 'string' ? profile.city : '') || '').toLowerCase();
+    const industry = (profile.industry || profile.businessCategoryName || profile.businessCategory || '').toLowerCase();
+    const position = (profile.position || '').toLowerCase();
+    const company = (profile.company || '').toLowerCase();
+    const fullName = (profile.fullName || profile.businessName || profile.name || '').toLowerCase();
+    const skills = Array.isArray(profile.skills) ? profile.skills.map((s) => String(s).toLowerCase()) : [];
+    const interests = Array.isArray(profile.interests) ? profile.interests.map((i) => String(i).toLowerCase()) : [];
+    const aboutMe = (profile.aboutMe || profile.businessDescription || profile.businessTagline || '').toLowerCase();
+
+    const searchableText = [
+      fullName,
+      industry,
+      position,
+      company,
+      cityName,
+      skills.join(' '),
+      interests.join(' '),
+      aboutMe,
+    ].join(' ');
+
+    let score = 0;
+    const matchReasons = [];
+
+    const matchedKeywords = new Set();
+    keywords.forEach((kw) => {
+      if (!kw || kw.length < 2) return;
+      if (position.includes(kw) || industry.includes(kw)) {
+        score += 14;
+        matchedKeywords.add(kw);
+      } else if (skills.some((s) => s.includes(kw))) {
+        score += 12;
+        matchedKeywords.add(kw);
+      } else if (interests.some((i) => i.includes(kw))) {
+        score += 10;
+        matchedKeywords.add(kw);
+      } else if (searchableText.includes(kw)) {
+        score += 6;
+        matchedKeywords.add(kw);
+      }
+    });
+
+    // Exact phrase/token bonus from raw user words
+    rawTokens.forEach((tok) => {
+      if (tok !== targetCity && searchableText.includes(tok)) {
+        score += 5;
+      }
+    });
+
+    if (matchedKeywords.size > 0) {
+      if (industry) {
+        matchReasons.push(`Relevant industry: ${profile.industry || profile.businessCategoryName}`);
+      } else if (position) {
+        matchReasons.push(`Relevant role: ${profile.position}`);
+      }
+      const matchedSkillsList = skills.filter((s) => keywords.some((kw) => s.includes(kw)));
+      if (matchedSkillsList.length > 0) {
+        matchReasons.push(`Skills in ${matchedSkillsList.slice(0, 2).join(', ')}`);
+      }
+      const matchedInterestsList = interests.filter((i) => keywords.some((kw) => i.includes(kw)));
+      if (matchedInterestsList.length > 0 && matchReasons.length < 3) {
+        matchReasons.push(`Interests in ${matchedInterestsList.slice(0, 2).join(', ')}`);
+      }
+    }
+
+    if (targetCity && cityName && (cityName.includes(targetCity) || targetCity.includes(cityName))) {
+      score += 15;
+      const displayCity = profile.cityName || profile.city?.name || targetCity;
+      matchReasons.push(`Based in ${displayCity}`);
+    } else if (!targetCity && userCityName && cityName && cityName.includes(userCityName)) {
+      score += 4;
+    }
+
+    return {
+      profile,
+      score,
+      matchReasons: matchReasons.length > 0 ? matchReasons.slice(0, 3) : ['Matches your Ask AI search'],
+    };
+  });
+
+  const filtered = scored
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+
+  return filtered.map((item) => ({
+    ...item.profile,
+    aiMatchScore: item.score,
+    aiMatchReasons: item.matchReasons,
+  }));
+}
+
+/**
+ * Generate a concise, professional "About Me" bio using OpenAI (with smart fallback).
+ */
+async function generateAboutMeBio(profileInput = {}) {
+  const fullName = (profileInput.fullName || '').trim();
+  const position = (profileInput.position || '').trim();
+  const company = (profileInput.company || '').trim();
+  const industry = (profileInput.industry || '').trim();
+  const city = (profileInput.city || '').trim();
+  const skills = Array.isArray(profileInput.skills) ? profileInput.skills.filter(Boolean) : [];
+  const interests = Array.isArray(profileInput.interests) ? profileInput.interests.filter(Boolean) : [];
+  const habits = Array.isArray(profileInput.habits) ? profileInput.habits.filter(Boolean) : [];
+
+  const profileFacts = [
+    fullName ? `Name: ${fullName}` : null,
+    position ? `Role/Position: ${position}` : null,
+    company ? `Company: ${company}` : null,
+    industry ? `Industry: ${industry}` : null,
+    city ? `City: ${city}` : null,
+    skills.length > 0 ? `Skills: ${skills.join(', ')}` : null,
+    interests.length > 0 ? `Interests: ${interests.join(', ')}` : null,
+    habits.length > 0 ? `Habits: ${habits.join(', ')}` : null,
+  ].filter(Boolean);
+
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (apiKey && apiKey.startsWith('sk-') && profileFacts.length > 0) {
+    try {
+      const response = await axios.post(
+        'https://api.openai.com/v1/chat/completions',
+        {
+          model: 'gpt-4o-mini',
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You write concise, warm, professional "About Me" profile summaries for Connect.in (a professional & community network in India). Write 2 to 3 natural sentences (45-65 words max) in third-person or title-less bio style without starting with the person\'s name unless natural (e.g., "Digital marketing professional with experience in... Passionate about... Open to networking, collaborations and new opportunities."). Do not invent fake years of experience or companies not provided. Return ONLY the bio text with no quotes or markdown.'
+            },
+            {
+              role: 'user',
+              content: `Generate an About Me bio using these profile details:\n${profileFacts.join('\n')}`
+            }
+          ],
+          max_tokens: 140,
+          temperature: 0.7
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 8000
+        }
+      );
+
+      const generated = response.data?.choices?.[0]?.message?.content?.trim();
+      if (generated) {
+        return generated.replace(/^["'\s]+|["'\s]+$/g, '').slice(0, 600);
+      }
+    } catch (err) {
+      console.error('OpenAI About Me generation error:', err.message);
+    }
+  }
+
+  // Smart fallback heuristic if OpenAI key is missing or fails
+  const rolePart = position && industry
+    ? `${position} in ${industry}`
+    : position || (industry ? `${industry} professional` : 'Professional');
+  const companyPart = company ? ` at ${company}` : '';
+  const cityPart = city ? ` based in ${city}` : '';
+  const skillsPart = skills.length > 0 ? ` with skills in ${skills.slice(0, 3).join(', ')}` : '';
+  const sentence1 = `${rolePart}${companyPart}${cityPart}${skillsPart}.`;
+
+  const interestSource = interests.length > 0 ? interests : habits;
+  const sentence2 = interestSource.length > 0
+    ? `Passionate about ${interestSource.slice(0, 3).join(', ')} and meaningful connections.`
+    : 'Always eager to learn, exchange ideas, and grow professionally.';
+
+  const sentence3 = 'Open to networking, collaborations, and new opportunities.';
+  return `${sentence1} ${sentence2} ${sentence3}`.slice(0, 600);
+}
+
 module.exports = {
   generateAiQuestion,
   generateAiAnswer,
   generateShareSubjectFromMessage,
   autoTagPostInterests,
   recommendPeopleAndBusinesses,
-  rankProfilesByAiProfileMatch
+  rankProfilesByAiProfileMatch,
+  searchProfilesByAskAiQuery,
+  generateAboutMeBio
 };

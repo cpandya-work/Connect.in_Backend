@@ -625,12 +625,12 @@ const getFeedWeb = async (userId, userGender, page = 1, limit = 20, filters = {}
     };
   });
 
-  // AI Profile-to-Profile matching or pincode grouping
+  // AI Profile-to-Profile matching (restricted to Top 10 Matches) or pincode grouping
   if (filters.aiMatches) {
     const loggedInUserDetail = await UserDetail.findById(loggedInUserDoc?.userDetailId)
       .populate('city')
       .lean();
-    result = rankProfilesByAiProfileMatch(loggedInUserDetail, result);
+    result = rankProfilesByAiProfileMatch(loggedInUserDetail, result).slice(0, 10);
   } else if (loggedInPincode) {
     const matchingProfiles = result.filter(p => p.pincode && p.pincode.toString().trim() === loggedInPincode);
     const nonMatchingProfiles = result.filter(p => !p.pincode || p.pincode.toString().trim() !== loggedInPincode);
@@ -858,7 +858,7 @@ const getBusinessFeed = async (userId, page = 1, limit = 20, filters = {}, searc
     const loggedInUserDetail = await UserDetail.findById(loggedInUserDoc?.userDetailId)
       .populate('city')
       .lean();
-    finalProfiles = rankProfilesByAiProfileMatch(loggedInUserDetail, decoratedProfiles);
+    finalProfiles = rankProfilesByAiProfileMatch(loggedInUserDetail, decoratedProfiles).slice(0, 10);
   } else if (loggedInPincode) {
     const matchingProfiles = decoratedProfiles.filter(p => p.pincode && p.pincode.toString().trim() === loggedInPincode);
     const nonMatchingProfiles = decoratedProfiles.filter(p => !p.pincode || p.pincode.toString().trim() !== loggedInPincode);

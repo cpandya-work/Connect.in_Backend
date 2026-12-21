@@ -22,6 +22,7 @@ const userDetailSchema = new mongoose.Schema({
   company: String,
   industry: String,
   position: { type: String, default: "" },
+  aboutMe: { type: String, default: "", maxLength: 600 },
   lastCompletedStep: { 
     type: Number, 
     default: 0,  // 0 = not started, 1-9 = step number

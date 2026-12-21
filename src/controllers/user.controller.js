@@ -996,6 +996,60 @@ const updateEmailPreferences = asyncHandler(async (req, res) => {
   }, 'Email preferences updated successfully');
 });
 
+/**
+ * POST /api/user/generate-about-me
+ * Generate an AI "About Me" summary from the user's profile details (or current form values)
+ */
+const generateAboutMeCtrl = asyncHandler(async (req, res) => {
+  const mongoose = require('mongoose');
+  const { generateAboutMeBio } = require('../services/ai.service');
+  const City = require('../models/City.model');
+  const Industry = require('../models/Industry.model');
+  const Company = require('../models/Company.model');
+  const Position = require('../models/Position.model');
+
+  const user = await User.findById(req.user._id).populate('userDetailId').lean();
+  const detail = user?.userDetailId || {};
+  const body = req.body || {};
+
+  const resolveName = async (val, Model) => {
+    if (!val) return '';
+    if (typeof val === 'object' && val.name) return val.name;
+    const str = String(val).trim();
+    if (mongoose.Types.ObjectId.isValid(str)) {
+      const doc = await Model.findById(str).select('name').lean();
+      return doc?.name || '';
+    }
+    return str;
+  };
+
+  const [cityName, industryName, companyName, positionName] = await Promise.all([
+    resolveName(body.city !== undefined ? body.city : detail.city, City),
+    resolveName(body.industry !== undefined ? body.industry : detail.industry, Industry),
+    resolveName(body.company !== undefined ? body.company : detail.company, Company),
+    resolveName(body.position !== undefined ? body.position : detail.position, Position),
+  ]);
+
+  const toArray = (v) => {
+    if (Array.isArray(v)) return v.filter(Boolean);
+    if (typeof v === 'string') return v.split(',').map((s) => s.trim()).filter(Boolean);
+    return [];
+  };
+
+  const aboutMe = await generateAboutMeBio({
+    fullName: body.fullName !== undefined ? body.fullName : detail.fullName,
+    city: cityName,
+    industry: industryName,
+    company: companyName,
+    position: positionName,
+    skills: body.skills !== undefined ? toArray(body.skills) : (detail.skills || []),
+    interests: body.interests !== undefined ? toArray(body.interests) : (detail.interests || []),
+    habits: body.habits !== undefined ? toArray(body.habits) : (detail.habits || []),
+  });
+
+  success(res, { aboutMe }, 'About Me generated successfully');
+});
+
 module.exports = {
   getProfile,
   createProfile,
@@ -1003,6 +1057,7 @@ module.exports = {
   getMemberDirectory,
   updateUserProfile,
   updateEmailPreferences,
+  generateAboutMeCtrl,
   logout,
   deleteUserAccount,
   saveProfileStep,
