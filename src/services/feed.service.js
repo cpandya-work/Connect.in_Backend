@@ -5,8 +5,25 @@ const UserRequests = require('../models/UserRequests.model');
 const UserConnections = require('../models/UserConnections.model');
 const UserSkips = require('../models/UserSkips.model');
 const City = require('../models/City.model');
+const Industry = require('../models/Industry.model');
+const Company = require('../models/Company.model');
 const mongoose = require('mongoose');
 const { rankProfilesByAiProfileMatch } = require('./ai.service');
+
+async function enrichUserDetailForAi(userDetail) {
+  if (!userDetail) return userDetail;
+  const enriched = { ...userDetail };
+
+  if (enriched.industry && mongoose.Types.ObjectId.isValid(String(enriched.industry).trim())) {
+    const indDoc = await Industry.findById(enriched.industry).select('name').lean();
+    if (indDoc?.name) enriched.industry = indDoc.name;
+  }
+  if (enriched.company && mongoose.Types.ObjectId.isValid(String(enriched.company).trim())) {
+    const compDoc = await Company.findById(enriched.company).select('name').lean();
+    if (compDoc?.name) enriched.company = compDoc.name;
+  }
+  return enriched;
+}
 
 function mulberry32(a) {
   return function() {
@@ -299,6 +316,13 @@ const getFeed = async (userId, userGender, cursor = null, limit = 20, filters = 
         religion: '$details.religion',
         status: '$details.status',
         industry: '$industryName',
+        company: '$details.company',
+        position: '$details.position',
+        skills: '$details.skills',
+        interests: '$details.interests',
+        habits: '$details.habits',
+        sports: '$details.sports',
+        aboutMe: '$details.aboutMe',
         distance: userLocation ? '$distance' : undefined,
         pincode: '$details.pincode',
       },
@@ -574,6 +598,13 @@ const getFeedWeb = async (userId, userGender, page = 1, limit = 20, filters = {}
         religion: '$details.religion',
         status: '$details.status',
         industry: '$industryName',
+        company: '$details.company',
+        position: '$details.position',
+        skills: '$details.skills',
+        interests: '$details.interests',
+        habits: '$details.habits',
+        sports: '$details.sports',
+        aboutMe: '$details.aboutMe',
         distance: userLocation ? '$distance' : undefined,
         pincode: '$details.pincode',
       },
@@ -625,12 +656,13 @@ const getFeedWeb = async (userId, userGender, page = 1, limit = 20, filters = {}
     };
   });
 
-  // AI Profile-to-Profile matching (restricted to Top 10 Matches) or pincode grouping
+  // AI Profile-to-Profile matching (restricted to Top 12 Matches) or pincode grouping
   if (filters.aiMatches) {
-    const loggedInUserDetail = await UserDetail.findById(loggedInUserDoc?.userDetailId)
+    const rawDetail = await UserDetail.findById(loggedInUserDoc?.userDetailId)
       .populate('city')
       .lean();
-    result = rankProfilesByAiProfileMatch(loggedInUserDetail, result).slice(0, 10);
+    const loggedInUserDetail = await enrichUserDetailForAi(rawDetail);
+    result = rankProfilesByAiProfileMatch(loggedInUserDetail, result).slice(0, 12);
   } else if (loggedInPincode) {
     const matchingProfiles = result.filter(p => p.pincode && p.pincode.toString().trim() === loggedInPincode);
     const nonMatchingProfiles = result.filter(p => !p.pincode || p.pincode.toString().trim() !== loggedInPincode);
@@ -855,10 +887,11 @@ const getBusinessFeed = async (userId, page = 1, limit = 20, filters = {}, searc
 
   let finalProfiles = decoratedProfiles;
   if (filters.aiMatches) {
-    const loggedInUserDetail = await UserDetail.findById(loggedInUserDoc?.userDetailId)
+    const rawDetail = await UserDetail.findById(loggedInUserDoc?.userDetailId)
       .populate('city')
       .lean();
-    finalProfiles = rankProfilesByAiProfileMatch(loggedInUserDetail, decoratedProfiles).slice(0, 10);
+    const loggedInUserDetail = await enrichUserDetailForAi(rawDetail);
+    finalProfiles = rankProfilesByAiProfileMatch(loggedInUserDetail, decoratedProfiles).slice(0, 12);
   } else if (loggedInPincode) {
     const matchingProfiles = decoratedProfiles.filter(p => p.pincode && p.pincode.toString().trim() === loggedInPincode);
     const nonMatchingProfiles = decoratedProfiles.filter(p => !p.pincode || p.pincode.toString().trim() !== loggedInPincode);

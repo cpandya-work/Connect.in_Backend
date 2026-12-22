@@ -226,8 +226,8 @@ const askAiSearchCtrl = asyncHandler(async (req, res) => {
 
   if (!trimmedQuery) {
     const [peopleRes, bizRes] = await Promise.all([
-      getFeedWeb(req.user._id, user.userDetailId.gender, 1, 10, { aiMatches: true }, '', null, userCityId),
-      getBusinessFeed(req.user._id, 1, 10, { aiMatches: true }, '', userCityId),
+      getFeedWeb(req.user._id, user.userDetailId.gender, 1, 12, { aiMatches: true }, '', null, userCityId),
+      getBusinessFeed(req.user._id, 1, 12, { aiMatches: true }, '', userCityId),
     ]);
 
     return success(res, {
@@ -247,8 +247,8 @@ const askAiSearchCtrl = asyncHandler(async (req, res) => {
   ]);
 
   const [people, businesses] = await Promise.all([
-    searchProfilesByAskAiQuery(trimmedQuery, loggedInUserDetail, peoplePoolRes.profiles || [], 10),
-    searchProfilesByAskAiQuery(trimmedQuery, loggedInUserDetail, bizPoolRes.profiles || [], 10),
+    searchProfilesByAskAiQuery(trimmedQuery, loggedInUserDetail, peoplePoolRes.profiles || [], 12),
+    searchProfilesByAskAiQuery(trimmedQuery, loggedInUserDetail, bizPoolRes.profiles || [], 12),
   ]);
 
   if (saveHistory) {

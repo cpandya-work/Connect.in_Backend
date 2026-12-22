@@ -367,99 +367,132 @@ async function recommendPeopleAndBusinesses(questionContent, targetSegments = {}
 }
 
 /**
- * Rank candidate profiles using AI Profile-to-Profile matching logic.
- * Matches logged-in user's profile summary (industry, position, skills, interests, habits, sports, location)
- * against candidate profiles.
+ * Rank candidate profiles using AI Profile-to-Profile matching logic based on priority:
+ * 1. Industry (most important)
+ * 2. Interest
+ * 3. Skills
+ * 4. Company
+ * 5. Hobbies (habits / sports)
+ * 6. Age (+/- 2 yrs)
+ * 7. Pincode
+ * Location alone is never used as a match reason.
  */
 function rankProfilesByAiProfileMatch(loggedInUserDetail, candidateProfiles) {
   if (!loggedInUserDetail || !Array.isArray(candidateProfiles) || candidateProfiles.length === 0) {
     return candidateProfiles;
   }
 
-  const userCityName = (loggedInUserDetail.city?.name || loggedInUserDetail.city || '').toString().toLowerCase();
-  const userIndustry = (loggedInUserDetail.industry || loggedInUserDetail.businessCategory?.name || '').toString().toLowerCase();
-  const userPosition = (loggedInUserDetail.position || '').toString().toLowerCase();
-  const userCompany = (loggedInUserDetail.company || '').toString().toLowerCase();
-  const userSkills = (loggedInUserDetail.skills || []).map(s => String(s).toLowerCase());
-  const userInterests = (loggedInUserDetail.interests || []).map(i => String(i).toLowerCase());
-  const userHabits = (loggedInUserDetail.habits || []).map(h => String(h).toLowerCase());
-  const userSports = (loggedInUserDetail.sports || []).map(s => String(s).toLowerCase());
-  const userDesc = (loggedInUserDetail.businessDescription || loggedInUserDetail.businessTagline || '').toString().toLowerCase();
+  const calcAge = (dob) => {
+    if (!dob) return null;
+    const d = new Date(dob);
+    if (Number.isNaN(d.getTime())) return null;
+    return Math.floor((Date.now() - d.getTime()) / (365.25 * 24 * 60 * 60 * 1000));
+  };
 
-  const userSummaryText = `${loggedInUserDetail.fullName || ''} ${loggedInUserDetail.businessName || ''} ${userCityName} ${userIndustry} ${userPosition} ${userCompany} ${userSkills.join(' ')} ${userInterests.join(' ')} ${userHabits.join(' ')} ${userSports.join(' ')} ${userDesc}`.toLowerCase();
-  const userTokens = userSummaryText.split(/\s+/).filter(w => w.length > 3);
+  const userIndustry = (loggedInUserDetail.industry || loggedInUserDetail.businessCategory?.name || '').toString().trim().toLowerCase();
+  const userCompany = (loggedInUserDetail.company || '').toString().trim().toLowerCase();
+  const userSkills = (loggedInUserDetail.skills || []).map(s => String(s).trim().toLowerCase()).filter(Boolean);
+  const userInterests = (loggedInUserDetail.interests || []).map(i => String(i).trim().toLowerCase()).filter(Boolean);
+  const userHobbies = [
+    ...(loggedInUserDetail.habits || []),
+    ...(loggedInUserDetail.sports || [])
+  ].map(h => String(h).trim().toLowerCase()).filter(Boolean);
+  const userAge = loggedInUserDetail.age || calcAge(loggedInUserDetail.dateOfBirth);
+  const userPincode = (loggedInUserDetail.pincode || '').toString().trim();
 
   const scoredProfiles = candidateProfiles.map(profile => {
     let score = 0;
     const matchReasons = [];
 
-    const cityName = (profile.city || profile.cityName || '').toString().toLowerCase();
-    const industry = (profile.industry || profile.businessCategory || '').toString().toLowerCase();
-    const position = (profile.position || '').toString().toLowerCase();
-    const company = (profile.company || '').toString().toLowerCase();
-    const skills = (profile.skills || []).map(s => String(s).toLowerCase());
-    const interests = (profile.interests || []).map(i => String(i).toLowerCase());
-    const habits = (profile.habits || []).map(h => String(h).toLowerCase());
-    const sports = (profile.sports || []).map(s => String(s).toLowerCase());
-    const candidateName = (profile.businessName || profile.fullName || profile.name || '').toString().toLowerCase();
+    const rawIndustry = (profile.industry || profile.businessCategoryName || profile.businessCategory || '').toString().trim();
+    const industry = /^[0-9a-fA-F]{24}$/.test(rawIndustry) ? '' : rawIndustry.toLowerCase();
+    const rawCompany = (profile.company || '').toString().trim();
+    const company = /^[0-9a-fA-F]{24}$/.test(rawCompany) ? '' : rawCompany.toLowerCase();
 
-    const candidateSummaryText = `${candidateName} ${cityName} ${industry} ${position} ${company} ${skills.join(' ')} ${interests.join(' ')} ${habits.join(' ')} ${sports.join(' ')}`.toLowerCase();
+    const skillsRaw = Array.isArray(profile.skills) ? profile.skills.filter(Boolean) : [];
+    const interestsRaw = Array.isArray(profile.interests) ? profile.interests.filter(Boolean) : [];
+    const hobbiesRaw = [
+      ...(Array.isArray(profile.habits) ? profile.habits : []),
+      ...(Array.isArray(profile.sports) ? profile.sports : [])
+    ].filter(Boolean);
 
-    // 1. Industry / Category Match
+    const skills = skillsRaw.map(s => String(s).trim().toLowerCase());
+    const interests = interestsRaw.map(i => String(i).trim().toLowerCase());
+    const hobbies = hobbiesRaw.map(h => String(h).trim().toLowerCase());
+
+    const candidateAge = profile.age || calcAge(profile.dateOfBirth);
+    const candidatePincode = (profile.pincode || '').toString().trim();
+
+    // 1. Industry (most important)
     if (userIndustry && industry && (userIndustry.includes(industry) || industry.includes(userIndustry))) {
-      score += 15;
-      matchReasons.push('Industry match');
+      score += 100;
+      matchReasons.push(`Industry: ${rawIndustry}`);
     }
 
-    // 2. Skills Match
-    const matchingSkills = userSkills.filter(s => s && (skills.includes(s) || candidateSummaryText.includes(s)));
-    if (matchingSkills.length > 0) {
-      score += matchingSkills.length * 10;
-      matchReasons.push('Skills match');
-    }
-
-    // 3. Interests Match
-    const matchingInterests = userInterests.filter(i => i && (interests.includes(i) || candidateSummaryText.includes(i)));
-    if (matchingInterests.length > 0) {
-      score += matchingInterests.length * 10;
-      matchReasons.push('Interests match');
-    }
-
-    // 4. Lifestyle Match (Habits / Sports)
-    const matchingHabits = userHabits.filter(h => h && (habits.includes(h) || candidateSummaryText.includes(h)));
-    const matchingSports = userSports.filter(sp => sp && (sports.includes(sp) || candidateSummaryText.includes(sp)));
-    if (matchingHabits.length > 0 || matchingSports.length > 0) {
-      score += (matchingHabits.length + matchingSports.length) * 5;
-      matchReasons.push('Lifestyle match');
-    }
-
-    // 5. City Proximity
-    if (userCityName && cityName && (userCityName.includes(cityName) || cityName.includes(userCityName))) {
-      score += 10;
-      matchReasons.push('Location match');
-    }
-
-    // 6. Text similarity score
-    userTokens.forEach(token => {
-      if (candidateSummaryText.includes(token)) {
-        score += 2;
-      }
+    // 2. Interest
+    const matchingInterests = interestsRaw.filter(i => {
+      const il = String(i).trim().toLowerCase();
+      return userInterests.some(ui => ui === il || ui.includes(il) || il.includes(ui));
     });
+    if (matchingInterests.length > 0) {
+      score += 60 + Math.max(0, matchingInterests.length - 1) * 15;
+      matchReasons.push(`Shared interests: ${matchingInterests.slice(0, 2).join(', ')}`);
+    }
+
+    // 3. Skills
+    const matchingSkills = skillsRaw.filter(s => {
+      const sl = String(s).trim().toLowerCase();
+      return userSkills.some(us => us === sl || us.includes(sl) || sl.includes(us));
+    });
+    if (matchingSkills.length > 0) {
+      score += 45 + Math.max(0, matchingSkills.length - 1) * 10;
+      matchReasons.push(`Shared skills: ${matchingSkills.slice(0, 2).join(', ')}`);
+    }
+
+    // 4. Company
+    if (userCompany && company && (userCompany.includes(company) || company.includes(userCompany))) {
+      score += 30;
+      matchReasons.push(`Company: ${rawCompany}`);
+    }
+
+    // 5. Hobbies (habits / sports)
+    const matchingHobbies = hobbiesRaw.filter(h => {
+      const hl = String(h).trim().toLowerCase();
+      return userHobbies.some(uh => uh === hl || uh.includes(hl) || hl.includes(uh));
+    });
+    if (matchingHobbies.length > 0) {
+      score += 20 + Math.max(0, matchingHobbies.length - 1) * 5;
+      matchReasons.push(`Shared hobbies: ${matchingHobbies.slice(0, 2).join(', ')}`);
+    }
+
+    // 6. Age (+/- 2 yrs)
+    if (userAge !== null && candidateAge !== null && Math.abs(userAge - candidateAge) <= 2) {
+      score += 12;
+      matchReasons.push('Similar age (±2 yrs)');
+    }
+
+    // 7. Pincode
+    if (userPincode && candidatePincode && userPincode === candidatePincode) {
+      score += 8;
+      matchReasons.push(`Same pincode (${candidatePincode})`);
+    }
 
     return {
       profile,
       score,
-      matchReasons: matchReasons.length > 0 ? matchReasons : ['AI Match']
+      matchReasons
     };
   });
 
-  // Sort descending by AI match score
-  scoredProfiles.sort((a, b) => b.score - a.score);
+  // Filter out profiles with zero relevant matches and sort descending by priority score
+  const matchedOnly = scoredProfiles
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score);
 
-  return scoredProfiles.map(item => ({
+  return matchedOnly.map(item => ({
     ...item.profile,
     aiMatchScore: item.score,
-    aiMatchReasons: item.matchReasons
+    aiMatchReasons: item.matchReasons.slice(0, 4)
   }));
 }
 
@@ -689,8 +722,9 @@ const QUERY_SYNONYMS = {
   it: ['information technology', 'software', 'tech', 'developer', 'engineering'],
   seo: ['search engine optimization', 'digital marketing', 'marketing'],
   marketing: ['digital marketing', 'branding', 'growth', 'seo', 'social media'],
-  developer: ['developers', 'software', 'web', 'frontend', 'backend', 'full stack', 'engineer'],
-  developers: ['developer', 'software', 'web', 'frontend', 'backend', 'full stack', 'engineer'],
+  web: ['web developer', 'web development', 'website', 'frontend', 'backend', 'full stack', 'javascript', 'react', 'react.js', 'node', 'node.js', 'html', 'css', 'software'],
+  developer: ['developers', 'software', 'software developer', 'web', 'web developer', 'frontend', 'backend', 'full stack', 'engineer', 'react', 'react.js', 'node', 'javascript', 'coding'],
+  developers: ['developer', 'software', 'software developer', 'web', 'web developer', 'frontend', 'backend', 'full stack', 'engineer', 'react', 'react.js', 'node', 'javascript', 'coding'],
   startup: ['startups', 'founder', 'entrepreneur', 'saas'],
   founders: ['founder', 'startup', 'ceo', 'entrepreneur'],
 };
@@ -770,9 +804,9 @@ async function extractAskAiQueryIntent(queryText, userCityName = '') {
 }
 
 /**
- * Filter and rank candidates using a natural-language Ask AI query (capped to Top 10).
+ * Filter and rank candidates using a natural-language Ask AI query (capped to Top 12).
  */
-async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candidates = [], limit = 10) {
+async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candidates = [], limit = 12) {
   if (!candidates || candidates.length === 0) return [];
   const cleanQuery = (queryText || '').trim();
   if (!cleanQuery) {
@@ -787,15 +821,28 @@ async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candida
 
   const intent = await extractAskAiQueryIntent(cleanQuery, userCityName);
   const { keywords, rawTokens, targetCity } = intent;
+  const nonCityKeywords = keywords.filter((kw) => kw && kw.length >= 2 && kw !== targetCity);
+
+  const userInterests = Array.isArray(loggedInUserDetail?.interests)
+    ? loggedInUserDetail.interests.map((i) => String(i).toLowerCase())
+    : [];
+  const userSkills = Array.isArray(loggedInUserDetail?.skills)
+    ? loggedInUserDetail.skills.map((s) => String(s).toLowerCase())
+    : [];
+  const userIndustry = (loggedInUserDetail?.industry || '').toLowerCase().trim();
 
   const scored = candidates.map((profile) => {
     const cityName = (profile.cityName || profile.city?.name || (typeof profile.city === 'string' ? profile.city : '') || '').toLowerCase();
-    const industry = (profile.industry || profile.businessCategoryName || profile.businessCategory || '').toLowerCase();
-    const position = (profile.position || '').toLowerCase();
+    const rawIndustry = profile.industry || profile.businessCategoryName || profile.businessCategory || '';
+    const industry = /^[0-9a-fA-F]{24}$/.test(String(rawIndustry).trim()) ? '' : String(rawIndustry).toLowerCase();
+    const rawPosition = profile.position || '';
+    const position = /^[0-9a-fA-F]{24}$/.test(String(rawPosition).trim()) ? '' : String(rawPosition).toLowerCase();
     const company = (profile.company || '').toLowerCase();
     const fullName = (profile.fullName || profile.businessName || profile.name || '').toLowerCase();
-    const skills = Array.isArray(profile.skills) ? profile.skills.map((s) => String(s).toLowerCase()) : [];
-    const interests = Array.isArray(profile.interests) ? profile.interests.map((i) => String(i).toLowerCase()) : [];
+    const skillsRaw = Array.isArray(profile.skills) ? profile.skills.filter(Boolean) : [];
+    const interestsRaw = Array.isArray(profile.interests) ? profile.interests.filter(Boolean) : [];
+    const skills = skillsRaw.map((s) => String(s).toLowerCase());
+    const interests = interestsRaw.map((i) => String(i).toLowerCase());
     const aboutMe = (profile.aboutMe || profile.businessDescription || profile.businessTagline || '').toLowerCase();
 
     const searchableText = [
@@ -803,7 +850,6 @@ async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candida
       industry,
       position,
       company,
-      cityName,
       skills.join(' '),
       interests.join(' '),
       aboutMe,
@@ -812,59 +858,91 @@ async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candida
     let score = 0;
     const matchReasons = [];
 
-    const matchedKeywords = new Set();
-    keywords.forEach((kw) => {
-      if (!kw || kw.length < 2) return;
-      if (position.includes(kw) || industry.includes(kw)) {
-        score += 14;
-        matchedKeywords.add(kw);
-      } else if (skills.some((s) => s.includes(kw))) {
-        score += 12;
-        matchedKeywords.add(kw);
-      } else if (interests.some((i) => i.includes(kw))) {
-        score += 10;
-        matchedKeywords.add(kw);
-      } else if (searchableText.includes(kw)) {
-        score += 6;
-        matchedKeywords.add(kw);
-      }
-    });
+    const matchedPositionKws = nonCityKeywords.filter((kw) => position && position.includes(kw));
+    const matchedIndustryKws = nonCityKeywords.filter((kw) => industry && industry.includes(kw));
+    const matchedSkills = skillsRaw.filter((s) => nonCityKeywords.some((kw) => String(s).toLowerCase().includes(kw)));
+    const matchedInterests = interestsRaw.filter((i) => nonCityKeywords.some((kw) => String(i).toLowerCase().includes(kw)));
+    const matchedAboutMe = nonCityKeywords.some((kw) => aboutMe && aboutMe.includes(kw));
+    const matchedOther = nonCityKeywords.some((kw) => fullName.includes(kw) || company.includes(kw));
 
-    // Exact phrase/token bonus from raw user words
+    if (matchedPositionKws.length > 0) {
+      score += 18;
+      matchReasons.push(`Relevant role: ${rawPosition}`);
+    }
+    if (matchedIndustryKws.length > 0) {
+      score += 16;
+      matchReasons.push(`Relevant industry: ${rawIndustry}`);
+    }
+    if (matchedSkills.length > 0) {
+      score += matchedSkills.length * 14;
+      matchReasons.push(`Skills in ${matchedSkills.slice(0, 2).join(', ')}`);
+    }
+    if (matchedInterests.length > 0) {
+      score += matchedInterests.length * 10;
+      matchReasons.push(`Interests in ${matchedInterests.slice(0, 2).join(', ')}`);
+    }
+    if (matchedAboutMe) {
+      score += 10;
+      matchReasons.push('Profile bio matches your search');
+    }
+    if (matchedOther && matchReasons.length === 0) {
+      score += 8;
+      matchReasons.push('Name or company matches your search');
+    }
+
+    // Exact token bonus from raw user words (excluding city)
     rawTokens.forEach((tok) => {
       if (tok !== targetCity && searchableText.includes(tok)) {
         score += 5;
       }
     });
 
-    if (matchedKeywords.size > 0) {
-      if (industry) {
-        matchReasons.push(`Relevant industry: ${profile.industry || profile.businessCategoryName}`);
-      } else if (position) {
-        matchReasons.push(`Relevant role: ${profile.position}`);
-      }
-      const matchedSkillsList = skills.filter((s) => keywords.some((kw) => s.includes(kw)));
-      if (matchedSkillsList.length > 0) {
-        matchReasons.push(`Skills in ${matchedSkillsList.slice(0, 2).join(', ')}`);
-      }
-      const matchedInterestsList = interests.filter((i) => keywords.some((kw) => i.includes(kw)));
-      if (matchedInterestsList.length > 0 && matchReasons.length < 3) {
-        matchReasons.push(`Interests in ${matchedInterestsList.slice(0, 2).join(', ')}`);
-      }
-    }
-
+    // City match
     if (targetCity && cityName && (cityName.includes(targetCity) || targetCity.includes(cityName))) {
       score += 15;
       const displayCity = profile.cityName || profile.city?.name || targetCity;
       matchReasons.push(`Based in ${displayCity}`);
     } else if (!targetCity && userCityName && cityName && cityName.includes(userCityName)) {
       score += 4;
+      const displayCity = profile.cityName || profile.city?.name || userCityName;
+      matchReasons.push(`Based in ${displayCity}`);
+    }
+
+    // Add helpful profile context & mutual affinity reasons so cards show rich match details
+    if (userIndustry && industry && (industry.includes(userIndustry) || userIndustry.includes(industry))) {
+      score += 4;
+      if (!matchReasons.some((r) => r.startsWith('Relevant industry:'))) {
+        matchReasons.push(`Same industry: ${rawIndustry}`);
+      }
+    }
+    const sharedSkills = skillsRaw.filter((s) => userSkills.includes(String(s).toLowerCase()));
+    if (sharedSkills.length > 0 && !matchReasons.some((r) => r.startsWith('Skills in'))) {
+      score += 3;
+      matchReasons.push(`Shared skills: ${sharedSkills.slice(0, 2).join(', ')}`);
+    }
+    const sharedInterests = interestsRaw.filter((i) => userInterests.includes(String(i).toLowerCase()));
+    if (sharedInterests.length > 0 && !matchReasons.some((r) => r.startsWith('Interests in'))) {
+      score += 3;
+      matchReasons.push(`Similar interests: ${sharedInterests.slice(0, 2).join(', ')}`);
+    }
+
+    // Fallback context from candidate's own profile if only city matched
+    if (matchReasons.length < 2) {
+      if (rawPosition && !matchReasons.some((r) => r.includes(rawPosition))) {
+        matchReasons.push(`Role: ${rawPosition}`);
+      }
+      if (rawIndustry && !/^[0-9a-fA-F]{24}$/.test(String(rawIndustry).trim()) && !matchReasons.some((r) => r.includes(rawIndustry))) {
+        matchReasons.push(`Industry: ${rawIndustry}`);
+      }
+      if (skillsRaw.length > 0 && !matchReasons.some((r) => r.startsWith('Skills'))) {
+        matchReasons.push(`Skills: ${skillsRaw.slice(0, 2).join(', ')}`);
+      }
     }
 
     return {
       profile,
       score,
-      matchReasons: matchReasons.length > 0 ? matchReasons.slice(0, 3) : ['Matches your Ask AI search'],
+      matchReasons: matchReasons.length > 0 ? matchReasons.slice(0, 4) : ['Matches your Ask AI search'],
     };
   });
 
