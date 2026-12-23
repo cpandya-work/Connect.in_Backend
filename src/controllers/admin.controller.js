@@ -86,6 +86,8 @@ const {
   getStageIncompleteCounts,
   getIncompleteProfileEmailCount,
   getIncompleteProfileEmailUsers,
+  getCompletedProfileEmailCount,
+  getCompletedProfileEmailUsers,
 } = require('../services/admin.service');
 const { createSkillSchema, updateSkillSchema } = require('../validators/skill.validator');
 const { createPositionSchema, updatePositionSchema } = require('../validators/position.validator');
@@ -1268,11 +1270,12 @@ const toggleAuthBannerCtrl = asyncHandler(async (req, res) => {
  */
 const broadcastOfferEmailCtrl = asyncHandler(async (req, res) => {
   if (!ensureBroadcastDaytimeWindow(res)) return;
-  const { title, description, imageUrl, offerUrl, days = 'all' } = req.body;
+  const { title, description, imageUrl, offerUrl, days = 'all', useTemplate = true } = req.body;
   if (!title || !description) {
     return res.status(400).json({ success: false, message: 'title and description are required' });
   }
-  const result = await broadcastOfferEmail(title, description, imageUrl, offerUrl, days);
+  const shouldUseTemplate = useTemplate !== false && useTemplate !== 'false';
+  const result = await broadcastOfferEmail(title, description, imageUrl, offerUrl, days, shouldUseTemplate);
   success(res, result, `Offer email sent to ${result.sent} users`);
 });
 
@@ -1625,7 +1628,7 @@ const sendTestVerificationEmailCtrl = asyncHandler(async (req, res) => {
  * Body: { email, title, description }
  */
 const sendTestOfferEmailCtrl = asyncHandler(async (req, res) => {
-  const { email, title, description } = req.body;
+  const { email, title, description, useTemplate = true } = req.body;
   if (!email || !email.trim()) return res.status(400).json({ success: false, message: 'Test email address is required' });
   if (!title || !title.trim()) return res.status(400).json({ success: false, message: 'Title is required' });
   if (!description || !description.trim()) return res.status(400).json({ success: false, message: 'Description is required' });
@@ -1634,8 +1637,9 @@ const sendTestOfferEmailCtrl = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
   }
 
+  const shouldUseTemplate = useTemplate !== false && useTemplate !== 'false';
   const { sendBroadcastOfferEmail } = require('../services/email.service');
-  const result = await sendBroadcastOfferEmail([email.trim()], title.trim(), description.trim());
+  const result = await sendBroadcastOfferEmail([email.trim()], title.trim(), description.trim(), null, null, shouldUseTemplate);
   success(res, result, `Test offer email sent successfully to ${email}`);
 });
 
@@ -1737,6 +1741,67 @@ const sendTestIncompleteProfileEmailCtrl = asyncHandler(async (req, res) => {
   const cfg = INCOMPLETE_PROFILE_STAGE_TEMPLATES[stage] || INCOMPLETE_PROFILE_STAGE_TEMPLATES.incomplete_profile;
   const resolvedSubject = replaceNamePlaceholders((subject && subject.trim()) ? subject.trim() : cfg.subject, 'Test User');
   const html = renderIncompleteProfileStageEmailHtml(stage, 'Test User', htmlContent);
+
+  await sendEmail(email.trim(), resolvedSubject, html);
+  success(res, {}, `Test email sent successfully to ${email}`);
+});
+
+/**
+ * Get count of users with completed profiles and verified email
+ * Query: days (7, 15, 30, 45, all)
+ */
+const getCompletedProfileEmailCountCtrl = asyncHandler(async (req, res) => {
+  const { days = 'all' } = req.query;
+  const count = await getCompletedProfileEmailCount(days);
+  success(res, { count }, 'Completed profile email user count retrieved');
+});
+
+/**
+ * Broadcast email to users with completed profiles only
+ * Body: { days, subject, htmlContent }
+ */
+const sendCompletedProfileEmailBroadcastCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
+  const { days = 'all', subject = '', htmlContent = '' } = req.body;
+  if (!process.env.SMTP_HOST) {
+    return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
+  }
+
+  const recipients = await getCompletedProfileEmailUsers(days);
+  if (recipients.length === 0) {
+    return res.status(200).json({ success: true, data: { sent: 0, skipped: 0 }, message: 'No completed profile users found matching the criteria' });
+  }
+
+  const { sendCompletedProfileEmails } = require('../services/email.service');
+  const result = await sendCompletedProfileEmails(recipients, subject, htmlContent);
+  success(res, result, `Email broadcast sent to ${result.sent} user${result.sent !== 1 ? 's' : ''}`);
+});
+
+/**
+ * Send test email for Completed Profiles template
+ * Body: { email, subject, htmlContent }
+ */
+const sendTestCompletedProfileEmailCtrl = asyncHandler(async (req, res) => {
+  const { email, subject = '', htmlContent = '' } = req.body;
+  if (!email || !email.trim()) {
+    return res.status(400).json({ success: false, message: 'Test email address is required' });
+  }
+  if (!process.env.SMTP_HOST) {
+    return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
+  }
+
+  const {
+    sendEmail,
+    renderCompletedProfileEmailHtml,
+    AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT,
+    replaceNamePlaceholders,
+  } = require('../services/email.service');
+
+  const resolvedSubject = replaceNamePlaceholders(
+    (subject && subject.trim()) ? subject.trim() : AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.subject,
+    'Test User'
+  );
+  const html = renderCompletedProfileEmailHtml('Test User', htmlContent);
 
   await sendEmail(email.trim(), resolvedSubject, html);
   success(res, {}, `Test email sent successfully to ${email}`);
@@ -3312,6 +3377,9 @@ module.exports = {
   getIncompleteProfileEmailCountCtrl,
   sendIncompleteProfileEmailBroadcastCtrl,
   sendTestIncompleteProfileEmailCtrl,
+  getCompletedProfileEmailCountCtrl,
+  sendCompletedProfileEmailBroadcastCtrl,
+  sendTestCompletedProfileEmailCtrl,
   getSharePromptsCtrl,
   getSharePromptsAnalyticsCtrl,
   createSharePromptCtrl,

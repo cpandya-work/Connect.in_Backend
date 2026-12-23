@@ -1335,7 +1335,7 @@ const buildActiveUserTimeFilter = (days) => {
   };
 };
 
-const broadcastOfferEmail = async (title, description, imageUrl = null, offerUrl = null, days = 'all') => {
+const broadcastOfferEmail = async (title, description, imageUrl = null, offerUrl = null, days = 'all', useTemplate = true) => {
   let query = {};
 
   const activeFilter = buildActiveUserTimeFilter(days);
@@ -1357,7 +1357,7 @@ const broadcastOfferEmail = async (title, description, imageUrl = null, offerUrl
     .lean();
 
   const emails = users.map((u) => u.userDetailId?.email).filter(Boolean);
-  const result = await sendBroadcastOfferEmail(emails, title, description, imageUrl, offerUrl);
+  const result = await sendBroadcastOfferEmail(emails, title, description, imageUrl, offerUrl, useTemplate);
   return { totalEmails: emails.length, ...result };
 };
 
@@ -2713,6 +2713,50 @@ const getIncompleteProfileEmailCount = async (stage = 'incomplete_profile', days
   return recipients.length;
 };
 
+const getCompletedProfileEmailUsers = async (days = 'all') => {
+  const query = {};
+  const activeFilter = buildActiveUserTimeFilter(days);
+  if (activeFilter) {
+    Object.assign(query, activeFilter);
+  }
+
+  const matchingDetails = await UserDetail.find({
+    ...VERIFIED_EMAIL_DETAIL_FILTER,
+    isProfileComplete: true,
+  })
+    .select('_id email fullName businessName')
+    .lean();
+
+  const detailIds = matchingDetails.map(d => d._id);
+  if (detailIds.length === 0) return [];
+
+  query.userDetailId = { $in: detailIds };
+
+  const users = await User.find(query)
+    .populate('userDetailId', 'fullName businessName email')
+    .select('userDetailId')
+    .lean();
+
+  const seenEmails = new Set();
+  const recipients = [];
+  for (const user of users) {
+    const email = String(user.userDetailId?.email || '').trim().toLowerCase();
+    if (email && !seenEmails.has(email)) {
+      seenEmails.add(email);
+      recipients.push({
+        email,
+        fullName: user.userDetailId?.fullName || user.userDetailId?.businessName || 'User'
+      });
+    }
+  }
+  return recipients;
+};
+
+const getCompletedProfileEmailCount = async (days = 'all') => {
+  const recipients = await getCompletedProfileEmailUsers(days);
+  return recipients.length;
+};
+
 module.exports = {
   getPositionsList,
   createPosition,
@@ -2789,6 +2833,8 @@ module.exports = {
   getStageIncompleteCounts,
   getIncompleteProfileEmailCount,
   getIncompleteProfileEmailUsers,
+  getCompletedProfileEmailCount,
+  getCompletedProfileEmailUsers,
 };
 
 /**

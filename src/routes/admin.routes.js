@@ -81,6 +81,9 @@ const {
   getIncompleteProfileEmailCountCtrl,
   sendIncompleteProfileEmailBroadcastCtrl,
   sendTestIncompleteProfileEmailCtrl,
+  getCompletedProfileEmailCountCtrl,
+  sendCompletedProfileEmailBroadcastCtrl,
+  sendTestCompletedProfileEmailCtrl,
   getDashboardStatsCtrl,
   getStatsTrendCtrl,
   getPendingPostsCtrl,
@@ -370,6 +373,10 @@ router.post('/notifications/test-incomplete-sms', sendTestIncompleteSmsCtrl);
 router.get('/notifications/broadcast-incomplete-profile-email-count', getIncompleteProfileEmailCountCtrl);
 router.post('/notifications/broadcast-incomplete-profile-email', sendIncompleteProfileEmailBroadcastCtrl);
 router.post('/notifications/test-incomplete-profile-email', sendTestIncompleteProfileEmailCtrl);
+
+router.get('/notifications/broadcast-completed-profile-email-count', getCompletedProfileEmailCountCtrl);
+router.post('/notifications/broadcast-completed-profile-email', sendCompletedProfileEmailBroadcastCtrl);
+router.post('/notifications/test-completed-profile-email', sendTestCompletedProfileEmailCtrl);
 
 
 // Auth banner management routes

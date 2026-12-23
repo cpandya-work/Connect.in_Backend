@@ -543,19 +543,27 @@ const sendAnswerRepliedEmail = async (receiverEmail, receiverName, replierName, 
 
 // ─── 5. Broadcast Offer ──────────────────────────────────────────────────────
 
-const sendBroadcastOfferEmail = async (recipientEmails, offerTitle, offerDescription, offerImageUrl = null, offerUrl = null) => {
+const sendBroadcastOfferEmail = async (recipientEmails, offerTitle, offerDescription, offerImageUrl = null, offerUrl = null, useTemplate = true) => {
   if (!recipientEmails || recipientEmails.length === 0) return { sent: 0, skipped: 0 };
 
   const subject = offerTitle || 'Exclusive Offer for Connect Members';
 
-  // Send message directly as entered without any template wrapper, header, CTA button, or footer
-  // to avoid email clients categorizing the email into the Promotions tab.
-  const html = (offerDescription.includes('<p>') || offerDescription.includes('<div>') || offerDescription.includes('<br'))
+  const formattedBody = (offerDescription.includes('<p>') || offerDescription.includes('<div>') || offerDescription.includes('<br') || offerDescription.includes('<h') || offerDescription.includes('<table') || offerDescription.includes('<ul'))
     ? offerDescription
     : offerDescription
         .split('\n')
-        .map(line => line.trim() ? `<p style="margin: 0 0 12px 0; font-size: 15px; color: #222222; line-height: 1.6;">${line}</p>` : '<br/>')
+        .map(line => line.trim() ? `<p style="margin: 0 0 12px 0; font-size: 15px; color: #495057; line-height: 1.7;">${line}</p>` : '<br/>')
         .join('');
+
+  const html = useTemplate
+    ? (formattedBody.includes('<!DOCTYPE') || formattedBody.includes('<html')
+        ? formattedBody
+        : baseTemplate(`
+            <h2 style="margin:0 0 14px;color:#081332;font-size:22px;font-weight:700;">${subject}</h2>
+            ${formattedBody}
+            ${ctaButton(offerUrl || APP_URL, 'Explore on Connect India')}
+          `))
+    : formattedBody;
 
   let sent = 0;
   let skipped = 0;
@@ -733,6 +741,84 @@ const sendIncompleteProfileStageEmails = async (recipients, stage = 'incomplete_
           sent++;
         } catch (err) {
           console.error(`[Email] Stage (${stage}) send failed for ${recipient.email}:`, err.message);
+          skipped++;
+        }
+      })
+    );
+  }
+
+  return { sent, skipped };
+};
+
+const AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT = {
+  subject: 'Hi {name}, turn on Auto Connect to grow your network effortlessly! 🤝',
+  ctaLabel: 'Enable Auto Connect Now',
+  renderDefaultInner: (name) => `
+    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Never miss a relevant connection, ${name}! ✨</h2>
+    <p style="margin:0 0 18px;color:#495057;font-size:15px;line-height:1.7;">
+      Your Connect India profile is complete — now let our <strong>Ask AI</strong> engine work for you automatically.
+    </p>
+    <table width="100%" cellpadding="0" cellspacing="0" style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;margin-bottom:22px;">
+      <tr>
+        <td style="padding:20px 24px;">
+          <p style="margin:0 0 10px;color:#081332;font-weight:700;font-size:14px;">Why enable Auto Connect with Matches?</p>
+          <ul style="margin:0;padding-left:18px;color:#4b5563;font-size:14px;line-height:1.9;">
+            <li>Search once for the professionals or businesses you want to meet (e.g., <em>"Startup founders in Chennai"</em>).</li>
+            <li>Toggle <strong>Auto Connect with Matches</strong> ON.</li>
+            <li>We automatically send connection requests to current and future matching members for you!</li>
+          </ul>
+        </td>
+      </tr>
+    </table>
+    <p style="margin:0;color:#495057;font-size:14px;line-height:1.6;">
+      Head over to the <strong>Ask AI</strong> tab today and enable <strong>Auto Connect</strong> in one click.
+    </p>
+  `,
+};
+
+const renderCompletedProfileEmailHtml = (fullName = 'User', customBodyTemplate = '', trackingPixelUrl = '') => {
+  const askAiUrl = `${APP_URL}/?tab=ask-ai`;
+  if (customBodyTemplate && customBodyTemplate.trim()) {
+    const resolvedBody = replaceNamePlaceholders(customBodyTemplate.trim(), fullName);
+    if (resolvedBody.includes('<!DOCTYPE') || resolvedBody.includes('<html')) {
+      return appendTrackingPixelToHtml(resolvedBody, trackingPixelUrl);
+    }
+    const formattedBody = (resolvedBody.includes('<p') || resolvedBody.includes('<div') || resolvedBody.includes('<h') || resolvedBody.includes('<ul') || resolvedBody.includes('<table') || resolvedBody.includes('<br'))
+      ? resolvedBody
+      : resolvedBody.split('\n').map(line => line.trim() ? `<p style="margin:0 0 12px 0;color:#495057;font-size:15px;line-height:1.7;">${line}</p>` : '<br/>').join('');
+    return baseTemplate(`
+      ${formattedBody}
+      ${ctaButton(askAiUrl, AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.ctaLabel)}
+    `, trackingPixelUrl);
+  }
+
+  return baseTemplate(`
+    ${AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.renderDefaultInner(fullName || 'User')}
+    ${ctaButton(askAiUrl, AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.ctaLabel)}
+  `, trackingPixelUrl);
+};
+
+const sendCompletedProfileEmails = async (recipients, customSubject = '', customBodyTemplate = '') => {
+  if (!recipients || recipients.length === 0) return { sent: 0, skipped: 0 };
+
+  const rawSubject = (customSubject && customSubject.trim()) ? customSubject.trim() : AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.subject;
+  let sent = 0;
+  let skipped = 0;
+  const BATCH_SIZE = 50;
+
+  for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+    const batch = recipients.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (recipient) => {
+        if (!recipient.email) { skipped++; return; }
+        try {
+          const name = recipient.fullName || 'User';
+          const resolvedSubject = replaceNamePlaceholders(rawSubject, name);
+          const html = renderCompletedProfileEmailHtml(name, customBodyTemplate);
+          await sendEmail(recipient.email, resolvedSubject, html);
+          sent++;
+        } catch (err) {
+          console.error(`[Email] Completed profile send failed for ${recipient.email}:`, err.message);
           skipped++;
         }
       })
@@ -1109,6 +1195,9 @@ module.exports = {
   renderIncompleteProfileEmailHtml,
   renderIncompleteProfileStageEmailHtml,
   sendIncompleteProfileStageEmails,
+  AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT,
+  renderCompletedProfileEmailHtml,
+  sendCompletedProfileEmails,
   INCOMPLETE_PROFILE_STAGE_TEMPLATES,
   replaceNamePlaceholders,
   renderCityIndustrySnapshotEmailHtml,

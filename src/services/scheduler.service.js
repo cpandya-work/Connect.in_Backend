@@ -514,60 +514,56 @@ const scheduleCityIndustrySnapshots = async () => {
     if (total === 0) return { scheduled: 0 };
 
     const lookupMaps = await loadSnapshotReferenceMaps();
-    const chunkSize = Math.ceil(total / 7);
+    const scheduledFor = new Date();
     let queuedCount = 0;
+    const bulkOps = [];
 
-    for (let day = 0; day < 7; day++) {
-      const startIdx = day * chunkSize;
-      const endIdx = Math.min(startIdx + chunkSize, total);
-      const chunk = targetUsers.slice(startIdx, endIdx);
-      const scheduledFor = getFutureDate(day, 10); // Schedule for 10:00 AM on subsequent days
+    for (const user of targetUsers) {
+      // Find last 50 users registered in the same city and same industry
+      const rawMatches = await UserDetail.find({
+        city: user.city,
+        industry: user.industry,
+        _id: { $ne: user._id }
+      })
+        .sort({ _id: -1 })
+        .limit(50)
+        .select('fullName businessName isBusinessProfile position company industry city')
+        .lean();
 
-      const bulkOps = [];
+      const matches = await resolveSnapshotMatchDetails(rawMatches, lookupMaps);
+      const userIndustryName = resolveMasterFieldName(user.industry, lookupMaps.industryMap);
+      const userCityName = resolveMasterFieldName(user.city, lookupMaps.cityMap);
+      const resolvedSubject = customSubjectTemplate
+        .replace(/{name}/g, user.fullName || 'Member')
+        .replace(/{industry}/g, userIndustryName)
+        .replace(/{city}/g, userCityName);
 
-      for (const user of chunk) {
-        // Find last 50 users registered in the same city and same industry
-        const rawMatches = await UserDetail.find({
-          city: user.city,
-          industry: user.industry,
-          _id: { $ne: user._id }
-        })
-          .sort({ _id: -1 })
-          .limit(50)
-          .select('fullName businessName isBusinessProfile position company industry city')
-          .lean();
-
-        const matches = await resolveSnapshotMatchDetails(rawMatches, lookupMaps);
-        const userIndustryName = resolveMasterFieldName(user.industry, lookupMaps.industryMap);
-        const userCityName = resolveMasterFieldName(user.city, lookupMaps.cityMap);
-        const resolvedSubject = customSubjectTemplate
-          .replace(/{name}/g, user.fullName || 'Member')
-          .replace(/{industry}/g, userIndustryName)
-          .replace(/{city}/g, userCityName);
-
-        // Only generate email queue if matches exist to provide a meaningful network value
-        if (matches && matches.length > 0) {
-          bulkOps.push(buildQueuedMailItem({
-            userId: user._id,
-            recipient: user.email,
-            recipientName: user.fullName || 'User',
-            subject: resolvedSubject,
-            type: 'CITY_INDUSTRY_SNAPSHOT',
-            scheduledFor,
-            renderHtml: (trackingUrl) => renderCityIndustrySnapshotEmailHtml(
-              user.fullName || 'User',
-              matches,
-              customBody,
-              trackingUrl,
-              { industryName: userIndustryName, cityName: userCityName }
-            )
-          }));
-        }
+      // Only generate email queue if matches exist to provide a meaningful network value
+      if (matches && matches.length > 0) {
+        bulkOps.push(buildQueuedMailItem({
+          userId: user._id,
+          recipient: user.email,
+          recipientName: user.fullName || 'User',
+          subject: resolvedSubject,
+          type: 'CITY_INDUSTRY_SNAPSHOT',
+          scheduledFor,
+          renderHtml: (trackingUrl) => renderCityIndustrySnapshotEmailHtml(
+            user.fullName || 'User',
+            matches,
+            customBody,
+            trackingUrl,
+            { industryName: userIndustryName, cityName: userCityName }
+          )
+        }));
       }
+    }
 
-      if (bulkOps.length > 0) {
-        await MailQueue.insertMany(bulkOps);
-        queuedCount += bulkOps.length;
+    if (bulkOps.length > 0) {
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < bulkOps.length; i += CHUNK_SIZE) {
+        const chunk = bulkOps.slice(i, i + CHUNK_SIZE);
+        await MailQueue.insertMany(chunk);
+        queuedCount += chunk.length;
       }
     }
 
