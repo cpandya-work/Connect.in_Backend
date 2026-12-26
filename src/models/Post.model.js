@@ -85,6 +85,10 @@ const postSchema = new mongoose.Schema({
     ref: 'ConnectionGroup',
     default: null
   },
+  connectionGroupIds: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'ConnectionGroup'
+  }],
   isApproved: {
     type: Boolean,
     default: false,

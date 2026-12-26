@@ -20,6 +20,8 @@ const {
   deletePosition,
   getTrafficSourcesStats,
   getTrafficSourceTrend,
+  assignTrafficSourceToUser,
+  assignTrafficSourceByPhone,
   getUsersList,
   getSkillsList,
   createSkill,
@@ -1233,8 +1235,8 @@ const createAuthBannerCtrl = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, message: 'Image file is required' });
   }
   const { type } = req.body;
-  if (!type || !['desktop', 'mobile'].includes(type)) {
-    return res.status(400).json({ success: false, message: 'type must be "desktop" or "mobile"' });
+  if (!type || !['desktop', 'mobile', 'business_desktop', 'business_mobile'].includes(type)) {
+    return res.status(400).json({ success: false, message: 'type must be "desktop", "mobile", "business_desktop", or "business_mobile"' });
   }
 
   const imageUrl = req.file.path;
@@ -1275,6 +1277,12 @@ const broadcastOfferEmailCtrl = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, message: 'title and description are required' });
   }
   const shouldUseTemplate = useTemplate !== false && useTemplate !== 'false';
+  await saveBroadcastMailerSection('offerEmail', {
+    title: String(title).trim(),
+    description: String(description).trim(),
+    days,
+    useTemplate: shouldUseTemplate,
+  });
   const result = await broadcastOfferEmail(title, description, imageUrl, offerUrl, days, shouldUseTemplate);
   success(res, result, `Offer email sent to ${result.sent} users`);
 });
@@ -1300,7 +1308,7 @@ const sendBroadcastNotificationCtrl = asyncHandler(async (req, res) => {
   success(res, result, 'Broadcast notification sent successfully');
 });
 
-const VALID_INCOMPLETE_SMS_STAGES = ['email_verified', 'basic_profile', 'incomplete_profile'];
+const VALID_INCOMPLETE_SMS_STAGES = ['otp_verified', 'email_verified', 'basic_profile', 'incomplete_profile'];
 
 /**
  * Get count of users with incomplete profiles
@@ -1638,6 +1646,11 @@ const sendTestOfferEmailCtrl = asyncHandler(async (req, res) => {
   }
 
   const shouldUseTemplate = useTemplate !== false && useTemplate !== 'false';
+  await saveBroadcastMailerSection('offerEmail', {
+    title: title.trim(),
+    description: description.trim(),
+    useTemplate: shouldUseTemplate,
+  });
   const { sendBroadcastOfferEmail } = require('../services/email.service');
   const result = await sendBroadcastOfferEmail([email.trim()], title.trim(), description.trim(), null, null, shouldUseTemplate);
   success(res, result, `Test offer email sent successfully to ${email}`);
@@ -1682,6 +1695,90 @@ const VALID_INCOMPLETE_EMAIL_STAGES = ['email_verified', 'basic_profile', 'incom
  * Get count of users matching an incomplete profile email stage & activity window
  * Query: stage ('email_verified' | 'basic_profile' | 'incomplete_profile'), days ('7' | '15' | '30' | '45' | 'all')
  */
+const BROADCAST_MAILER_SETTINGS_KEY = 'broadcast_mailer_settings';
+
+async function saveBroadcastMailerSection(sectionPath, data) {
+  const existing = await Setting.findOne({ key: BROADCAST_MAILER_SETTINGS_KEY }).lean();
+  const value = existing?.value && typeof existing.value === 'object' ? { ...existing.value } : {};
+  const parts = sectionPath.split('.');
+  let cursor = value;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    cursor[k] = cursor[k] && typeof cursor[k] === 'object' ? { ...cursor[k] } : {};
+    cursor = cursor[k];
+  }
+  const lastKey = parts[parts.length - 1];
+  cursor[lastKey] = {
+    ...(cursor[lastKey] && typeof cursor[lastKey] === 'object' ? cursor[lastKey] : {}),
+    ...data,
+  };
+  await Setting.findOneAndUpdate(
+    { key: BROADCAST_MAILER_SETTINGS_KEY },
+    { $set: { value } },
+    { upsert: true, new: true }
+  );
+  return value;
+}
+
+const getBroadcastMailerSettingsCtrl = asyncHandler(async (req, res) => {
+  const doc = await Setting.findOne({ key: BROADCAST_MAILER_SETTINGS_KEY }).lean();
+  success(res, { settings: doc?.value || {} }, 'Broadcast mailer settings retrieved');
+});
+
+function normalizeSchedulePayload(schedule = {}) {
+  const daysOfWeek = Array.isArray(schedule.daysOfWeek)
+    ? schedule.daysOfWeek.map((d) => Number(d)).filter((d) => d >= 0 && d <= 6)
+    : [];
+  const sendTime = typeof schedule.sendTime === 'string' && /^\d{2}:\d{2}$/.test(schedule.sendTime)
+    ? schedule.sendTime
+    : '10:00';
+  const isEnabled = schedule.isEnabled !== undefined ? Boolean(schedule.isEnabled) : true;
+  return { isEnabled, daysOfWeek, sendTime };
+}
+
+const saveIncompleteProfileScheduleCtrl = asyncHandler(async (req, res) => {
+  const { stage = 'incomplete_profile', days = 'all', subject = '', htmlContent = '', schedule = {} } = req.body || {};
+  if (!VALID_INCOMPLETE_EMAIL_STAGES.includes(stage)) {
+    return res.status(400).json({ success: false, message: 'Invalid stage parameter' });
+  }
+
+  const updated = await saveBroadcastMailerSection(`incompleteProfile.${stage}`, {
+    days,
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+    schedule: normalizeSchedulePayload(schedule),
+  });
+
+  success(res, { settings: updated }, `Schedule saved for ${stage}`);
+});
+
+const saveCompletedProfileScheduleCtrl = asyncHandler(async (req, res) => {
+  const { days = 'all', subject = '', htmlContent = '', schedule = {} } = req.body || {};
+
+  const updated = await saveBroadcastMailerSection('completedProfile', {
+    days,
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+    schedule: normalizeSchedulePayload(schedule),
+  });
+
+  success(res, { settings: updated }, 'Schedule saved for completed profile mailer');
+});
+
+const saveIncompleteProfileSmsScheduleCtrl = asyncHandler(async (req, res) => {
+  const { stage = 'incomplete_profile', days = 'all', schedule = {} } = req.body || {};
+  if (!VALID_INCOMPLETE_SMS_STAGES.includes(stage)) {
+    return res.status(400).json({ success: false, message: 'Invalid stage parameter' });
+  }
+
+  const updated = await saveBroadcastMailerSection(`incompleteProfileSms.${stage}`, {
+    days,
+    schedule: normalizeSchedulePayload(schedule),
+  });
+
+  success(res, { settings: updated }, `Notification schedule saved for ${stage}`);
+});
+
 const getIncompleteProfileEmailCountCtrl = asyncHandler(async (req, res) => {
   const { stage = 'incomplete_profile', days = 'all' } = req.query;
   if (!VALID_INCOMPLETE_EMAIL_STAGES.includes(stage)) {
@@ -1704,6 +1801,12 @@ const sendIncompleteProfileEmailBroadcastCtrl = asyncHandler(async (req, res) =>
   if (!process.env.SMTP_HOST) {
     return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
   }
+
+  await saveBroadcastMailerSection(`incompleteProfile.${stage}`, {
+    days,
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+  });
 
   const recipients = await getIncompleteProfileEmailUsers(stage, days);
   if (recipients.length === 0) {
@@ -1730,6 +1833,11 @@ const sendTestIncompleteProfileEmailCtrl = asyncHandler(async (req, res) => {
   if (!process.env.SMTP_HOST) {
     return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
   }
+
+  await saveBroadcastMailerSection(`incompleteProfile.${stage}`, {
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+  });
 
   const {
     sendEmail,
@@ -1767,6 +1875,12 @@ const sendCompletedProfileEmailBroadcastCtrl = asyncHandler(async (req, res) => 
     return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
   }
 
+  await saveBroadcastMailerSection('completedProfile', {
+    days,
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+  });
+
   const recipients = await getCompletedProfileEmailUsers(days);
   if (recipients.length === 0) {
     return res.status(200).json({ success: true, data: { sent: 0, skipped: 0 }, message: 'No completed profile users found matching the criteria' });
@@ -1789,6 +1903,11 @@ const sendTestCompletedProfileEmailCtrl = asyncHandler(async (req, res) => {
   if (!process.env.SMTP_HOST) {
     return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
   }
+
+  await saveBroadcastMailerSection('completedProfile', {
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+  });
 
   const {
     sendEmail,
@@ -1816,14 +1935,35 @@ const getDashboardStatsCtrl = asyncHandler(async (req, res) => {
 });
 
 const getTrafficSourcesStatsCtrl = asyncHandler(async (req, res) => {
-  const stats = await getTrafficSourcesStats();
+  const { days = '7' } = req.query;
+  const stats = await getTrafficSourcesStats({ days });
   success(res, stats, 'Traffic source stats retrieved successfully');
 });
 
 const getTrafficSourceTrendCtrl = asyncHandler(async (req, res) => {
-  const { source } = req.query;
-  const trend = await getTrafficSourceTrend(source);
+  const { source, days = 7 } = req.query;
+  const trend = await getTrafficSourceTrend(source, days);
   success(res, { trend }, 'Traffic source trend retrieved successfully');
+});
+
+const assignTrafficSourceCtrl = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { trafficSource } = req.body || {};
+  const updated = await assignTrafficSourceToUser(id, trafficSource);
+  success(res, {
+    userId: updated._id,
+    assignedTrafficSource: updated.assignedTrafficSource,
+  }, updated.assignedTrafficSource
+    ? `Traffic source "${updated.assignedTrafficSource}" assigned successfully`
+    : 'Assigned traffic source removed successfully');
+});
+
+const assignTrafficSourceByPhoneCtrl = asyncHandler(async (req, res) => {
+  const { phoneNumber, trafficSource } = req.body || {};
+  const result = await assignTrafficSourceByPhone(phoneNumber, trafficSource);
+  success(res, result, result.assignedTrafficSource
+    ? `Traffic source "${result.assignedTrafficSource}" assigned to ${result.name}`
+    : 'Assigned traffic source removed');
 });
 
 const getStatsTrendCtrl = asyncHandler(async (req, res) => {
@@ -2528,6 +2668,11 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
       });
     }
   }
+
+  await saveBroadcastMailerSection(`incompleteProfile.${stage}`, {
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+  });
 
   const {
     sendEmail,
@@ -3272,6 +3417,8 @@ module.exports = {
   updateBusinessCategoryCtrl,
   getTrafficSourcesStatsCtrl,
   getTrafficSourceTrendCtrl,
+  assignTrafficSourceCtrl,
+  assignTrafficSourceByPhoneCtrl,
   getUsersListCtrl,
   getSkillsListCtrl,
   getSkillByIdCtrl,
@@ -3380,6 +3527,10 @@ module.exports = {
   getCompletedProfileEmailCountCtrl,
   sendCompletedProfileEmailBroadcastCtrl,
   sendTestCompletedProfileEmailCtrl,
+  getBroadcastMailerSettingsCtrl,
+  saveIncompleteProfileScheduleCtrl,
+  saveCompletedProfileScheduleCtrl,
+  saveIncompleteProfileSmsScheduleCtrl,
   getSharePromptsCtrl,
   getSharePromptsAnalyticsCtrl,
   createSharePromptCtrl,

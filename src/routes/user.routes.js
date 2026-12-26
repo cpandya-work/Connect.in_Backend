@@ -11,6 +11,8 @@ const {
   skipToDashboard,
   updateEmailPreferences,
   generateAboutMeCtrl,
+  getMyTrafficSourcesStatsCtrl,
+  getMyTrafficSourceTrendCtrl,
 } = require('../controllers/user.controller');
 const { protect, optionalAuth } = require('../middlewares/auth.middleware');
 const upload = require('../middlewares/businessProfileUpload.middleware');
@@ -26,6 +28,8 @@ const PROFILE_UPLOAD_FIELDS = [
 // Specific protected profile routes must come before /profile/:id
 router.get('/profile/progress', protect, getProfileProgress);
 router.get('/profile', protect, getProfile);
+router.get('/traffic-sources', protect, getMyTrafficSourcesStatsCtrl);
+router.get('/traffic-sources/trend', protect, getMyTrafficSourceTrendCtrl);
 router.put('/email-preferences', protect, express.json(), updateEmailPreferences);
 router.post('/generate-about-me', protect, express.json(), generateAboutMeCtrl);
 router.post('/profile/step', protect, upload.fields(PROFILE_UPLOAD_FIELDS), saveProfileStep);

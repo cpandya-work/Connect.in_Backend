@@ -7,6 +7,8 @@ const {
   updateBusinessCategoryCtrl,
   getTrafficSourcesStatsCtrl,
   getTrafficSourceTrendCtrl,
+  assignTrafficSourceCtrl,
+  assignTrafficSourceByPhoneCtrl,
   getUsersListCtrl,
   getSkillsListCtrl,
   getSkillByIdCtrl,
@@ -84,6 +86,10 @@ const {
   getCompletedProfileEmailCountCtrl,
   sendCompletedProfileEmailBroadcastCtrl,
   sendTestCompletedProfileEmailCtrl,
+  getBroadcastMailerSettingsCtrl,
+  saveIncompleteProfileScheduleCtrl,
+  saveCompletedProfileScheduleCtrl,
+  saveIncompleteProfileSmsScheduleCtrl,
   getDashboardStatsCtrl,
   getStatsTrendCtrl,
   getPendingPostsCtrl,
@@ -147,6 +153,8 @@ router.get('/dashboard-stats/incomplete-profiles/csv', downloadStageIncompletePr
 router.get('/dashboard-stats/incomplete-profiles/counts', getStageIncompleteCountsCtrl);
 router.get('/traffic-sources', getTrafficSourcesStatsCtrl);
 router.get('/traffic-sources/trend', getTrafficSourceTrendCtrl);
+router.put('/traffic-sources/assign-by-phone', assignTrafficSourceByPhoneCtrl);
+router.put('/users/:id/assign-traffic-source', assignTrafficSourceCtrl);
 
 // User management routes
 // GET /api/admin/users?page=1&limit=10&search=john
@@ -377,6 +385,10 @@ router.post('/notifications/test-incomplete-profile-email', sendTestIncompletePr
 router.get('/notifications/broadcast-completed-profile-email-count', getCompletedProfileEmailCountCtrl);
 router.post('/notifications/broadcast-completed-profile-email', sendCompletedProfileEmailBroadcastCtrl);
 router.post('/notifications/test-completed-profile-email', sendTestCompletedProfileEmailCtrl);
+router.get('/notifications/mailer-settings', getBroadcastMailerSettingsCtrl);
+router.put('/notifications/incomplete-profile-schedule', saveIncompleteProfileScheduleCtrl);
+router.put('/notifications/completed-profile-schedule', saveCompletedProfileScheduleCtrl);
+router.put('/notifications/incomplete-profile-sms-schedule', saveIncompleteProfileSmsScheduleCtrl);
 
 
 // Auth banner management routes

@@ -175,6 +175,7 @@ const getUsersList = async ({ page = 1, limit = 10, search = '', city = '', indu
       _id: user._id,
       phoneNumber: user.phoneNumber,
       trafficSource: user.trafficSource || 'direct',
+      assignedTrafficSource: user.assignedTrafficSource || null,
       isActive: user.isActive !== false,
       currentLocation: user.currentLocation,
       createdAt: user.createdAt,
@@ -1421,6 +1422,19 @@ const buildIncompleteSmsUserQuery = async (days, stage = 'incomplete_profile') =
     Object.assign(query, activeFilter);
   }
 
+  if (stage === 'otp_verified') {
+    const progressedDetails = await UserDetail.find({
+      $or: [VERIFIED_EMAIL_DETAIL_FILTER, BASIC_PROFILE_DONE_DETAIL_FILTER]
+    })
+      .select('_id')
+      .lean();
+    const progressedIds = progressedDetails.map(d => d._id);
+    if (progressedIds.length > 0) {
+      query.userDetailId = { $nin: progressedIds };
+    }
+    return query;
+  }
+
   const matchingDetails = await UserDetail.find(buildIncompleteSmsStageDetailFilter(stage))
     .select('_id')
     .lean();
@@ -2107,11 +2121,12 @@ const getStatsTrend = async (statId) => {
  * @param {string} source - Traffic source parameter
  * @returns {Promise<Array>} Array of trend points
  */
-const getTrafficSourceTrend = async (source) => {
+const getTrafficSourceTrend = async (source, days = 7) => {
+  const numDays = [7, 30, 60, 90].includes(parseInt(days, 10)) ? parseInt(days, 10) : 7;
   const trends = [];
 
-  // Generate date ranges for the last 7 days (including today)
-  for (let i = 6; i >= 0; i--) {
+  // Generate date ranges for the last N days (including today)
+  for (let i = numDays - 1; i >= 0; i--) {
     const start = new Date();
     start.setDate(start.getDate() - i);
     start.setHours(0, 0, 0, 0);
@@ -2208,7 +2223,32 @@ const getTrafficSourceTrend = async (source) => {
  * Get stats of users count grouped by traffic source
  * @returns {Promise<Object>} Object containing stats array and totalCompleteProfiles
  */
-const getTrafficSourcesStats = async () => {
+const getTrafficSourcesStats = async ({ days = 'all', sourceFilter = null } = {}) => {
+  const baseUserMatch = {};
+
+  if (days && days !== 'all') {
+    const numDays = parseInt(days, 10);
+    if (!Number.isNaN(numDays) && numDays > 0) {
+      const cutoff = new Date();
+      cutoff.setDate(cutoff.getDate() - (numDays - 1));
+      cutoff.setHours(0, 0, 0, 0);
+      baseUserMatch.createdAt = { $gte: cutoff };
+    }
+  }
+
+  if (sourceFilter) {
+    if (sourceFilter === 'direct') {
+      baseUserMatch.$or = [
+        { trafficSource: 'direct' },
+        { trafficSource: { $exists: false } },
+        { trafficSource: null },
+        { trafficSource: '' },
+      ];
+    } else {
+      baseUserMatch.trafficSource = sourceFilter;
+    }
+  }
+
   // Find incomplete user details
   const incompleteDetails = await UserDetail.find({
     $or: [
@@ -2239,6 +2279,7 @@ const getTrafficSourcesStats = async () => {
   const [totalStats, completeStats, verifiedStats, basicStats] = await Promise.all([
     // Aggregate total users by traffic source (OTP Done)
     User.aggregate([
+      ...(Object.keys(baseUserMatch).length > 0 ? [{ $match: baseUserMatch }] : []),
       {
         $group: {
           _id: { $ifNull: ['$trafficSource', 'direct'] },
@@ -2257,6 +2298,7 @@ const getTrafficSourcesStats = async () => {
     User.aggregate([
       {
         $match: {
+          ...baseUserMatch,
           userDetailId: { $exists: true, $ne: null, $nin: incompleteIds }
         }
       },
@@ -2278,6 +2320,7 @@ const getTrafficSourcesStats = async () => {
     User.aggregate([
       {
         $match: {
+          ...baseUserMatch,
           userDetailId: { $exists: true, $ne: null, $in: verifiedIds }
         }
       },
@@ -2299,6 +2342,7 @@ const getTrafficSourcesStats = async () => {
     User.aggregate([
       {
         $match: {
+          ...baseUserMatch,
           userDetailId: { $exists: true, $ne: null, $in: basicIds }
         }
       },
@@ -2757,6 +2801,47 @@ const getCompletedProfileEmailCount = async (days = 'all') => {
   return recipients.length;
 };
 
+const assignTrafficSourceToUser = async (userId, trafficSource) => {
+  const normalized = trafficSource && String(trafficSource).trim() ? String(trafficSource).trim() : null;
+  const updated = await User.findByIdAndUpdate(
+    userId,
+    { $set: { assignedTrafficSource: normalized } },
+    { new: true }
+  ).select('_id assignedTrafficSource');
+  if (!updated) {
+    throw new Error('User not found');
+  }
+  return updated;
+};
+
+const assignTrafficSourceByPhone = async (phoneNumber, trafficSource) => {
+  const raw = String(phoneNumber || '').trim();
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 10) {
+    throw new Error('Please enter a valid 10-digit mobile number');
+  }
+  const last10 = digits.slice(-10);
+  const user = await User.findOne({
+    phoneNumber: { $in: [`+91${last10}`, last10, raw] },
+    isDeleted: { $ne: true },
+  }).populate('userDetailId', 'fullName businessName isBusinessProfile');
+
+  if (!user) {
+    throw new Error('No registered user found with this mobile number');
+  }
+
+  const normalized = trafficSource && String(trafficSource).trim() ? String(trafficSource).trim() : null;
+  user.assignedTrafficSource = normalized;
+  await user.save();
+
+  return {
+    userId: user._id,
+    phoneNumber: user.phoneNumber,
+    name: user.userDetailId?.businessName || user.userDetailId?.fullName || user.phoneNumber,
+    assignedTrafficSource: user.assignedTrafficSource,
+  };
+};
+
 module.exports = {
   getPositionsList,
   createPosition,
@@ -2770,6 +2855,8 @@ module.exports = {
   getSportById,
   getTrafficSourcesStats,
   getTrafficSourceTrend,
+  assignTrafficSourceToUser,
+  assignTrafficSourceByPhone,
   getUsersList,
   getSkillsList,
   createSkill,

@@ -321,7 +321,7 @@ const clickCardCtrl = asyncHandler(async (req, res) => {
 const listAuthBannersCtrl = asyncHandler(async (req, res) => {
   const { type } = req.query;
   const query = { isActive: true };
-  if (type && ['desktop', 'mobile'].includes(type)) {
+  if (type && ['desktop', 'mobile', 'business_desktop', 'business_mobile'].includes(type)) {
     query.type = type;
   }
   const banners = await AuthBannerModel.find(query).lean();

@@ -97,6 +97,7 @@ const getProfile = asyncHandler(async (req, res) => {
     password: userDetailObj.originalPassword || userDetailObj.password,
     originalid: user._id,
     role: user.role || 'user', // Include user role
+    assignedTrafficSource: user.assignedTrafficSource || null,
     ...userDetailObj,
     emailPreferences,
     city: cityName, // Replace city ID with city name
@@ -1050,6 +1051,52 @@ const generateAboutMeCtrl = asyncHandler(async (req, res) => {
   success(res, { aboutMe }, 'About Me generated successfully');
 });
 
+/**
+ * GET /api/user/traffic-sources
+ * Fetch traffic source stats scoped to the logged-in user's assignedTrafficSource
+ */
+const getMyTrafficSourcesStatsCtrl = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user._id).select('role assignedTrafficSource').lean();
+  const assignedSource = user?.assignedTrafficSource;
+  if (!assignedSource && user?.role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      message: 'No traffic source is assigned to your account',
+    });
+  }
+
+  const { getTrafficSourcesStats } = require('../services/admin.service');
+  const { days = '7' } = req.query;
+  const stats = await getTrafficSourcesStats({
+    days,
+    sourceFilter: user?.role === 'admin' && !assignedSource ? null : assignedSource,
+  });
+
+  success(res, stats, 'Assigned traffic source stats retrieved successfully');
+});
+
+/**
+ * GET /api/user/traffic-sources/trend
+ * Fetch traffic source trend scoped to the logged-in user's assignedTrafficSource
+ */
+const getMyTrafficSourceTrendCtrl = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user._id).select('role assignedTrafficSource').lean();
+  const assignedSource = user?.assignedTrafficSource;
+  if (!assignedSource && user?.role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      message: 'No traffic source is assigned to your account',
+    });
+  }
+
+  const { getTrafficSourceTrend } = require('../services/admin.service');
+  const { days = 7, source } = req.query;
+  const effectiveSource = user?.role === 'admin' && source ? source : assignedSource;
+  const trend = await getTrafficSourceTrend(effectiveSource, days);
+
+  success(res, { trend }, 'Assigned traffic source trend retrieved successfully');
+});
+
 module.exports = {
   getProfile,
   createProfile,
@@ -1058,6 +1105,8 @@ module.exports = {
   updateUserProfile,
   updateEmailPreferences,
   generateAboutMeCtrl,
+  getMyTrafficSourcesStatsCtrl,
+  getMyTrafficSourceTrendCtrl,
   logout,
   deleteUserAccount,
   saveProfileStep,

@@ -21,6 +21,7 @@ const {
   getGroupByIdCtrl,
   updateGroupCtrl,
   deleteGroupCtrl,
+  getSmartGroupSuggestionsCtrl,
 } = require('../controllers/connectionGroup.controller');
 const { protect } = require('../middlewares/auth.middleware');
 
@@ -31,6 +32,7 @@ router.use(protect);
 // Group management routes
 router.post('/groups', createGroupCtrl);
 router.get('/groups', getGroupsCtrl);
+router.get('/groups/smart-suggestions', getSmartGroupSuggestionsCtrl);
 router.get('/groups/:groupId', getGroupByIdCtrl);
 router.put('/groups/:groupId', updateGroupCtrl);
 router.delete('/groups/:groupId', deleteGroupCtrl);

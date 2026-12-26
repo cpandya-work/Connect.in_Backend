@@ -1025,10 +1025,134 @@ const runDynamicScheduledMailers = async (now = new Date()) => {
         await scheduleAskShareMailers();
       }
     }
+
+    await runScheduledBroadcastIncompleteMailers(now);
+    await runScheduledBroadcastCompletedMailer(now);
+    await runScheduledBroadcastIncompleteSms(now);
   } catch (err) {
     console.error('[Scheduler] Error in runDynamicScheduledMailers:', err);
   }
 };
+
+function isScheduleDueNow(sched, currentTimeStr, currentDay, minuteKey) {
+  if (!sched || sched.isEnabled !== true) return false;
+  const sendTime = sched.sendTime || '10:00';
+  const daysOfWeek = Array.isArray(sched.daysOfWeek) ? sched.daysOfWeek : [];
+  if (currentTimeStr !== sendTime) return false;
+  if (!daysOfWeek.includes(currentDay)) return false;
+  if (sched.lastRunMinuteKey === minuteKey) return false;
+  return true;
+}
+
+async function runScheduledBroadcastCompletedMailer(now = new Date()) {
+  try {
+    if (!process.env.SMTP_HOST) return;
+    const settingDoc = await Setting.findOne({ key: 'broadcast_mailer_settings' });
+    const completedCfg = settingDoc?.value?.completedProfile;
+    const sched = completedCfg?.schedule;
+
+    const { dateStr: todayDateStr, currentDay, timeStr: currentTimeStr } = getIstClockParts(now);
+    const minuteKey = `${todayDateStr} ${currentTimeStr}`;
+    if (!isScheduleDueNow(sched, currentTimeStr, currentDay, minuteKey)) return;
+
+    await Setting.updateOne(
+      { key: 'broadcast_mailer_settings' },
+      { $set: { 'value.completedProfile.schedule.lastRunMinuteKey': minuteKey } }
+    );
+
+    const { getCompletedProfileEmailUsers } = require('./admin.service');
+    const { sendCompletedProfileEmails } = require('./email.service');
+    const recipients = await getCompletedProfileEmailUsers(completedCfg.days || 'all');
+    if (recipients.length > 0) {
+      const res = await sendCompletedProfileEmails(
+        recipients,
+        completedCfg.subject || '',
+        completedCfg.htmlContent || ''
+      );
+      console.log(`[BroadcastScheduler] Completed profile mailer sent to ${res.sent} user(s) at ${minuteKey}.`);
+    }
+  } catch (err) {
+    console.error('[BroadcastScheduler] Error running scheduled completed profile mailer:', err);
+  }
+}
+
+async function runScheduledBroadcastIncompleteSms(now = new Date()) {
+  try {
+    const settingDoc = await Setting.findOne({ key: 'broadcast_mailer_settings' });
+    const smsCfg = settingDoc?.value?.incompleteProfileSms;
+    if (!smsCfg || typeof smsCfg !== 'object') return;
+
+    const { dateStr: todayDateStr, currentDay, timeStr: currentTimeStr } = getIstClockParts(now);
+    const minuteKey = `${todayDateStr} ${currentTimeStr}`;
+    const stages = ['otp_verified', 'email_verified', 'basic_profile', 'incomplete_profile'];
+
+    for (const stage of stages) {
+      const stageCfg = smsCfg[stage];
+      if (!isScheduleDueNow(stageCfg?.schedule, currentTimeStr, currentDay, minuteKey)) continue;
+
+      await Setting.updateOne(
+        { key: 'broadcast_mailer_settings' },
+        { $set: { [`value.incompleteProfileSms.${stage}.schedule.lastRunMinuteKey`]: minuteKey } }
+      );
+
+      const { getIncompleteProfileUsers } = require('./admin.service');
+      const { sendIncompleteProfileBulkSms } = require('./sms.service');
+      const users = await getIncompleteProfileUsers(stageCfg.days || 'all', stage);
+      if (users.length > 0) {
+        await sendIncompleteProfileBulkSms(users);
+        console.log(`[BroadcastScheduler] Incomplete SMS stage "${stage}" initiated for ${users.length} user(s) at ${minuteKey}.`);
+      }
+    }
+  } catch (err) {
+    console.error('[BroadcastScheduler] Error running scheduled incomplete profile SMS:', err);
+  }
+}
+
+async function runScheduledBroadcastIncompleteMailers(now = new Date()) {
+  try {
+    if (!process.env.SMTP_HOST) return;
+    const settingDoc = await Setting.findOne({ key: 'broadcast_mailer_settings' });
+    const incompleteCfg = settingDoc?.value?.incompleteProfile;
+    if (!incompleteCfg || typeof incompleteCfg !== 'object') return;
+
+    const { dateStr: todayDateStr, currentDay, timeStr: currentTimeStr } = getIstClockParts(now);
+    const minuteKey = `${todayDateStr} ${currentTimeStr}`;
+    const stages = ['otp_verified', 'email_verified', 'basic_profile', 'incomplete_profile'];
+
+    for (const stage of stages) {
+      const stageCfg = incompleteCfg[stage];
+      const sched = stageCfg?.schedule;
+      if (!sched || sched.isEnabled !== true) continue;
+
+      const sendTime = sched.sendTime || '10:00';
+      const daysOfWeek = Array.isArray(sched.daysOfWeek) ? sched.daysOfWeek : [];
+      if (currentTimeStr !== sendTime) continue;
+      if (!daysOfWeek.includes(currentDay)) continue;
+      if (sched.lastRunMinuteKey === minuteKey) continue;
+
+      // Mark run before sending to avoid duplicate sends within the same minute
+      await Setting.updateOne(
+        { key: 'broadcast_mailer_settings' },
+        { $set: { [`value.incompleteProfile.${stage}.schedule.lastRunMinuteKey`]: minuteKey } }
+      );
+
+      const { getIncompleteProfileEmailUsers } = require('./admin.service');
+      const { sendIncompleteProfileStageEmails } = require('./email.service');
+      const recipients = await getIncompleteProfileEmailUsers(stage, stageCfg.days || 'all');
+      if (recipients.length > 0) {
+        const res = await sendIncompleteProfileStageEmails(
+          recipients,
+          stage,
+          stageCfg.subject || '',
+          stageCfg.htmlContent || ''
+        );
+        console.log(`[BroadcastScheduler] Stage "${stage}" sent to ${res.sent} user(s) at ${minuteKey}.`);
+      }
+    }
+  } catch (err) {
+    console.error('[BroadcastScheduler] Error running scheduled incomplete profile mailers:', err);
+  }
+}
 
 let isOpenSyncRunning = false;
 const OPEN_SYNC_SETTING_KEY = 'last_email_open_active_sync_at';

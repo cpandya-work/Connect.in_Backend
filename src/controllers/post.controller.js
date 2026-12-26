@@ -12,7 +12,22 @@ const { generateAiQuestion, generateAiAnswer, autoTagPostInterests, recommendPeo
 const { success } = require('../utils/response');
 
 const createPost = asyncHandler(async (req, res) => {
-  const { content, connectionGroupId } = req.body;
+  const { content, connectionGroupId, connectionGroupIds } = req.body;
+  let parsedGroupIds = [];
+  if (Array.isArray(connectionGroupIds)) {
+    parsedGroupIds = connectionGroupIds.filter(Boolean);
+  } else if (typeof connectionGroupIds === 'string' && connectionGroupIds.trim()) {
+    try {
+      const arr = JSON.parse(connectionGroupIds);
+      if (Array.isArray(arr)) parsedGroupIds = arr.filter(Boolean);
+    } catch {
+      parsedGroupIds = connectionGroupIds.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  if (connectionGroupId && !parsedGroupIds.includes(String(connectionGroupId))) {
+    parsedGroupIds.unshift(String(connectionGroupId));
+  }
+  const primaryGroupId = parsedGroupIds[0] || connectionGroupId || null;
   const userId = req.user._id;
 
   const hasAttachments = req.files && req.files.length > 0;
@@ -221,7 +236,8 @@ const createPost = asyncHandler(async (req, res) => {
     linkPreview,
     targetSegments,
     authorCity,
-    connectionGroupId: connectionGroupId || null,
+    connectionGroupId: primaryGroupId,
+    connectionGroupIds: parsedGroupIds,
     isApproved,
     aiAnswer,
     aiRecommendations
@@ -405,6 +421,7 @@ const getPosts = asyncHandler(async (req, res) => {
 
       // 2. User sees posts shared with a group they are in
       { connectionGroupId: { $in: myGroupIds } },
+      { connectionGroupIds: { $in: myGroupIds } },
 
       // 3. User sees posts of connections targeted at connections or having no targetSegments
       {
