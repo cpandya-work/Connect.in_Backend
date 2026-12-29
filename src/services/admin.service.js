@@ -2276,7 +2276,7 @@ const getTrafficSourcesStats = async ({ days = 'all', sourceFilter = null } = {}
   }).select('_id').lean();
   const basicIds = basicDetails.map(d => d._id);
 
-  const [totalStats, completeStats, verifiedStats, basicStats] = await Promise.all([
+  const [totalStats, completeStats, verifiedStats, basicStats, assignedUsers] = await Promise.all([
     // Aggregate total users by traffic source (OTP Done)
     User.aggregate([
       ...(Object.keys(baseUserMatch).length > 0 ? [{ $match: baseUserMatch }] : []),
@@ -2359,8 +2359,30 @@ const getTrafficSourcesStats = async ({ days = 'all', sourceFilter = null } = {}
           _id: 0
         }
       }
-    ])
+    ]),
+    User.find({
+      assignedTrafficSource: { $exists: true, $nin: [null, ''] }
+    })
+      .populate('userDetailId', 'businessName fullName')
+      .select('phoneNumber assignedTrafficSource userDetailId')
+      .lean()
   ]);
+
+  const assignedMap = {};
+  assignedUsers.forEach(u => {
+    const key = String(u.assignedTrafficSource || '').trim().toLowerCase();
+    if (!key) return;
+    const digits = String(u.phoneNumber || '').replace(/\D/g, '');
+    const shortPhone = digits.length >= 10 ? digits.slice(-10) : (u.phoneNumber || '');
+    const companyName = u.userDetailId?.businessName || u.userDetailId?.fullName || '';
+    if (!assignedMap[key]) {
+      assignedMap[key] = [];
+    }
+    assignedMap[key].push({
+      phoneNumber: shortPhone,
+      companyName,
+    });
+  });
 
   // Create maps of source counts
   const completeMap = {};
@@ -2395,6 +2417,8 @@ const getTrafficSourcesStats = async ({ days = 'all', sourceFilter = null } = {}
     const basicProfileRate = otpDone > 0 ? parseFloat(((basicProfile / otpDone) * 100).toFixed(1)) : 0;
     const fullProfileRate = otpDone > 0 ? parseFloat(((fullProfile / otpDone) * 100).toFixed(1)) : 0;
 
+    const assignedList = assignedMap[String(item.trafficSource || '').trim().toLowerCase()] || [];
+
     return {
       trafficSource: item.trafficSource,
       count: otpDone,
@@ -2405,6 +2429,7 @@ const getTrafficSourcesStats = async ({ days = 'all', sourceFilter = null } = {}
       emailVerifiedRate,
       basicProfileRate,
       fullProfileRate,
+      assignedTo: assignedList,
       // Retaining backwards compatible fields
       completeCount: fullProfile,
       verifiedCount: emailVerified,
