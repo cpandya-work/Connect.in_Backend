@@ -3273,15 +3273,11 @@ async function getStageIncompleteUserMobiles(stage, { days = 'all', date = null 
       { userDetailId: { $nin: basicIds } }
     ];
   } else if (stage === 'full') {
-    // Step 4 (Incomplete): Users who have NOT completed Full Profile
+    // Step 4: Users who HAVE completed Full Profile
     const incompleteDetails = await UserDetail.find(FULL_PROFILE_INCOMPLETE_DETAIL_FILTER).select('_id').lean();
     const incompleteIds = incompleteDetails.map(d => d._id);
 
-    query.$or = [
-      { userDetailId: { $exists: false } },
-      { userDetailId: null },
-      { userDetailId: { $in: incompleteIds } }
-    ];
+    query.userDetailId = { $exists: true, $ne: null, $nin: incompleteIds };
   }
 
   const users = await User.find(query)
@@ -3350,11 +3346,7 @@ async function getStageIncompleteCounts(days = 'all') {
     }).select('phoneNumber').lean(),
     User.find({
       ...query,
-      $or: [
-        { userDetailId: { $exists: false } },
-        { userDetailId: null },
-        { userDetailId: { $in: incompleteIds } }
-      ]
+      userDetailId: { $exists: true, $ne: null, $nin: incompleteIds }
     }).select('phoneNumber').lean()
   ]);
 

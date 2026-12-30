@@ -1422,7 +1422,9 @@ const downloadStageIncompleteProfilesCSVCtrl = asyncHandler(async (req, res) => 
       ? `otp_done_${labelSuffix}.csv`
       : stage === 'email_verified'
         ? `email_verified_pending_basic_${labelSuffix}.csv`
-        : `incomplete_${stage}_stage_${labelSuffix}.csv`;
+        : stage === 'full'
+          ? `completed_profile_done_${labelSuffix}.csv`
+          : `incomplete_${stage}_stage_${labelSuffix}.csv`;
 
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
