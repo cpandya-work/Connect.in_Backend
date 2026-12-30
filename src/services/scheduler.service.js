@@ -476,14 +476,33 @@ async function resolveSnapshotMatchDetails(rawMatches = [], lookupMaps = null) {
   }));
 }
 
+async function getAskAiNetworkMatchesForUser(userDetail, resolvedCityCandidates = [], lookupMaps = null, limit = 12) {
+  if (!userDetail || !Array.isArray(resolvedCityCandidates) || resolvedCityCandidates.length === 0) {
+    return [];
+  }
+  const { rankProfilesByAiProfileMatch } = require('./ai.service');
+  const maps = lookupMaps || await loadSnapshotReferenceMaps([userDetail]);
+  const enrichedUser = {
+    ...userDetail,
+    industry: resolveMasterFieldName(userDetail.industry, maps.industryMap),
+    company: resolveMasterFieldName(userDetail.company, maps.companyMap),
+    position: resolveMasterFieldName(userDetail.position, maps.positionMap),
+  };
+  const userIdStr = String(userDetail._id || '');
+  const candidates = userIdStr
+    ? resolvedCityCandidates.filter((c) => String(c._id) !== userIdStr)
+    : resolvedCityCandidates;
+
+  return rankProfilesByAiProfileMatch(enrichedUser, candidates).slice(0, limit);
+}
+
 /**
- * 2. Same City & Same Industry Snapshot Mailer Generator
- * Runs weekly. Finds active users with completed profile (has city & industry),
- * divides them by 7, and queues a snapshot of matching users registered recently.
+ * 2. Network Snapshot Mailer Generator
+ * Uses the same Ask AI matching engine (top 12 matches in user's city) so Ask AI and Network Mailer stay aligned.
  */
 const scheduleCityIndustrySnapshots = async () => {
   try {
-    console.log('[Scheduler] Generating City & Industry Snapshot mailers...');
+    console.log('[Scheduler] Generating Network Snapshot mailers (Ask AI Top 12)...');
 
     const setting = await getMailerSetting('CITY_INDUSTRY_SNAPSHOT');
     if (!setting.isEnabled) {
@@ -501,7 +520,7 @@ const scheduleCityIndustrySnapshots = async () => {
       city: { $exists: true, $ne: null },
       industry: { $exists: true, $ne: null, $ne: '' },
       'emailPreferences.peopleNearYou': { $ne: false }
-    }).select('_id email fullName city industry').lean();
+    }).select('_id email fullName city industry company position skills interests habits sports dateOfBirth pincode').lean();
 
     if (setting.onlyActiveUsers) {
       const effectiveDays = resolveEffectiveActiveDays(true, setting.activeDays);
@@ -514,23 +533,27 @@ const scheduleCityIndustrySnapshots = async () => {
     if (total === 0) return { scheduled: 0 };
 
     const lookupMaps = await loadSnapshotReferenceMaps();
+    const cityCandidatesCache = new Map();
     const scheduledFor = new Date();
     let queuedCount = 0;
     const bulkOps = [];
 
     for (const user of targetUsers) {
-      // Find last 50 users registered in the same city and same industry
-      const rawMatches = await UserDetail.find({
-        city: user.city,
-        industry: user.industry,
-        _id: { $ne: user._id }
-      })
-        .sort({ _id: -1 })
-        .limit(50)
-        .select('fullName businessName isBusinessProfile position company industry city')
-        .lean();
+      const cityKey = String(user.city);
+      let resolvedCandidates = cityCandidatesCache.get(cityKey);
+      if (!resolvedCandidates) {
+        const rawCandidates = await UserDetail.find({
+          city: user.city,
+          isBusinessProfile: { $ne: true },
+          fullName: { $exists: true, $nin: [null, ''] }
+        })
+          .select('_id fullName businessName isBusinessProfile position company industry city skills interests habits sports dateOfBirth pincode')
+          .lean();
+        resolvedCandidates = await resolveSnapshotMatchDetails(rawCandidates, lookupMaps);
+        cityCandidatesCache.set(cityKey, resolvedCandidates);
+      }
 
-      const matches = await resolveSnapshotMatchDetails(rawMatches, lookupMaps);
+      const matches = await getAskAiNetworkMatchesForUser(user, resolvedCandidates, lookupMaps, 12);
       const userIndustryName = resolveMasterFieldName(user.industry, lookupMaps.industryMap);
       const userCityName = resolveMasterFieldName(user.city, lookupMaps.cityMap);
       const resolvedSubject = customSubjectTemplate
@@ -1280,6 +1303,7 @@ module.exports = {
   getScheduledMailerTargetCount,
   resolveScheduledOfferSubject,
   resolveSnapshotMatchDetails,
+  getAskAiNetworkMatchesForUser,
   getMailerSetting,
   scheduleIncompleteProfiles,
   scheduleCityIndustrySnapshots,

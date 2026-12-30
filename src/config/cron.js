@@ -6,6 +6,7 @@ const {
   syncOpenedEmailActiveUsers,
 } = require('../services/scheduler.service');
 const { runDailySharePrompts } = require('../services/sharePrompt.service');
+const { autoGenerateMissingAboutMe } = require('../services/ai.service');
 
 // Initialize Cron Jobs
 const initCronJobs = () => {
@@ -47,6 +48,15 @@ const initCronJobs = () => {
       await syncOpenedEmailActiveUsers();
     } catch (err) {
       console.error('[Cron] Error syncing opened email active users:', err);
+    }
+  }, { timezone: 'Asia/Kolkata' });
+
+  // 3. Daily About Me auto-generation for newly completed profiles (runs daily at 11:00 PM IST)
+  cron.schedule('0 23 * * *', async () => {
+    try {
+      await autoGenerateMissingAboutMe({ onlyToday: true });
+    } catch (err) {
+      console.error('[Cron] Error auto-generating About Me for newly completed profiles:', err);
     }
   }, { timezone: 'Asia/Kolkata' });
 

@@ -377,17 +377,27 @@ async function recommendPeopleAndBusinesses(questionContent, targetSegments = {}
  * 7. Pincode
  * Location alone is never used as a match reason.
  */
+function calcAgeFromDob(dob) {
+  if (!dob) return null;
+  const d = new Date(dob);
+  if (Number.isNaN(d.getTime())) return null;
+  return Math.floor((Date.now() - d.getTime()) / (365.25 * 24 * 60 * 60 * 1000));
+}
+
+function getAgeTierAndDiff(candidateAge, userAge) {
+  if (userAge === null || userAge === undefined || candidateAge === null || candidateAge === undefined) {
+    return { tier: 2, diff: Infinity };
+  }
+  const diff = Math.abs(userAge - candidateAge);
+  return { tier: diff <= 2 ? 0 : 1, diff };
+}
+
 function rankProfilesByAiProfileMatch(loggedInUserDetail, candidateProfiles) {
   if (!loggedInUserDetail || !Array.isArray(candidateProfiles) || candidateProfiles.length === 0) {
     return candidateProfiles;
   }
 
-  const calcAge = (dob) => {
-    if (!dob) return null;
-    const d = new Date(dob);
-    if (Number.isNaN(d.getTime())) return null;
-    return Math.floor((Date.now() - d.getTime()) / (365.25 * 24 * 60 * 60 * 1000));
-  };
+  const calcAge = calcAgeFromDob;
 
   const userIndustry = (loggedInUserDetail.industry || loggedInUserDetail.businessCategory?.name || '').toString().trim().toLowerCase();
   const userCompany = (loggedInUserDetail.company || '').toString().trim().toLowerCase();
@@ -477,17 +487,27 @@ function rankProfilesByAiProfileMatch(loggedInUserDetail, candidateProfiles) {
       matchReasons.push(`Same pincode (${candidatePincode})`);
     }
 
+    const { tier: ageTier, diff: ageDiff } = getAgeTierAndDiff(candidateAge, userAge);
+
     return {
       profile,
       score,
+      ageTier,
+      ageDiff,
       matchReasons
     };
   });
 
-  // Filter out profiles with zero relevant matches and sort descending by priority score
+  // Filter out profiles with zero relevant matches; prioritize +/- 2 yrs first, then gradually younger/older
   const matchedOnly = scoredProfiles
     .filter(item => item.score > 0)
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => {
+      if (userAge !== null) {
+        if (a.ageTier !== b.ageTier) return a.ageTier - b.ageTier;
+        if (a.ageTier === 1 && a.ageDiff !== b.ageDiff) return a.ageDiff - b.ageDiff;
+      }
+      return b.score - a.score;
+    });
 
   return matchedOnly.map(item => ({
     ...item.profile,
@@ -830,6 +850,7 @@ async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candida
     ? loggedInUserDetail.skills.map((s) => String(s).toLowerCase())
     : [];
   const userIndustry = (loggedInUserDetail?.industry || '').toLowerCase().trim();
+  const userAge = loggedInUserDetail?.age || calcAgeFromDob(loggedInUserDetail?.dateOfBirth);
 
   const scored = candidates.map((profile) => {
     const cityName = (profile.cityName || profile.city?.name || (typeof profile.city === 'string' ? profile.city : '') || '').toLowerCase();
@@ -939,16 +960,32 @@ async function searchProfilesByAskAiQuery(queryText, loggedInUserDetail, candida
       }
     }
 
+    const candidateAge = profile.age || calcAgeFromDob(profile.dateOfBirth);
+    const { tier: ageTier, diff: ageDiff } = getAgeTierAndDiff(candidateAge, userAge);
+    if (ageTier === 0) {
+      score += 3;
+      if (!matchReasons.some((r) => r.includes('age'))) {
+        matchReasons.push('Similar age (±2 yrs)');
+      }
+    }
+
     return {
       profile,
       score,
+      ageTier,
+      ageDiff,
       matchReasons: matchReasons.length > 0 ? matchReasons.slice(0, 4) : ['Matches your Ask AI search'],
     };
   });
 
   const filtered = scored
     .filter((item) => item.score > 0)
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.ageTier !== b.ageTier) return a.ageTier - b.ageTier;
+      if (a.ageDiff !== b.ageDiff) return a.ageDiff - b.ageDiff;
+      return 0;
+    })
     .slice(0, limit);
 
   return filtered.map((item) => ({
@@ -1039,6 +1076,112 @@ async function generateAboutMeBio(profileInput = {}) {
   return `${sentence1} ${sentence2} ${sentence3}`.slice(0, 600);
 }
 
+let isAboutMeBackfillRunning = false;
+
+/**
+ * Auto-generate About Me bios for completed individual profiles that don't have one yet.
+ * Used both for one-time backfill and the daily cron job.
+ */
+async function autoGenerateMissingAboutMe({ batchSize = 100, concurrency = 5, onlyToday = false } = {}) {
+  if (isAboutMeBackfillRunning) {
+    return { skipped: true, processed: 0, updated: 0 };
+  }
+  isAboutMeBackfillRunning = true;
+
+  try {
+    const Industry = require('../models/Industry.model');
+    const Company = require('../models/Company.model');
+    const Position = require('../models/Position.model');
+
+    const query = {
+      isProfileComplete: true,
+      isBusinessProfile: { $ne: true },
+      $or: [
+        { aboutMe: { $exists: false } },
+        { aboutMe: null },
+        { aboutMe: '' },
+        { aboutMe: /^\s*$/ },
+      ],
+    };
+
+    if (onlyToday) {
+      // Cover the current day (26h window to safely handle timezone/cron drift)
+      query.updatedAt = { $gte: new Date(Date.now() - 26 * 60 * 60 * 1000) };
+    }
+
+    const totalPending = await UserDetail.countDocuments(query);
+    if (totalPending === 0) {
+      return { totalPending: 0, processed: 0, updated: 0 };
+    }
+
+    const [industries, companies, positions] = await Promise.all([
+      Industry.find().select('_id name').lean(),
+      Company.find().select('_id name').lean(),
+      Position.find().select('_id name').lean(),
+    ]);
+    const industryMap = new Map(industries.map((d) => [String(d._id), d.name]));
+    const companyMap = new Map(companies.map((d) => [String(d._id), d.name]));
+    const positionMap = new Map(positions.map((d) => [String(d._id), d.name]));
+
+    const resolveName = (val, map) => {
+      const s = String(val || '').trim();
+      if (!s) return '';
+      if (/^[0-9a-fA-F]{24}$/.test(s)) return map.get(s) || '';
+      return s;
+    };
+
+    let processed = 0;
+    let updated = 0;
+
+    while (true) {
+      const batch = await UserDetail.find(query)
+        .populate('city', 'name')
+        .limit(batchSize)
+        .lean();
+
+      if (!batch || batch.length === 0) break;
+
+      for (let i = 0; i < batch.length; i += concurrency) {
+        const chunk = batch.slice(i, i + concurrency);
+        await Promise.all(
+          chunk.map(async (detail) => {
+            processed += 1;
+            const bio = await generateAboutMeBio({
+              fullName: detail.fullName || '',
+              position: resolveName(detail.position, positionMap),
+              company: resolveName(detail.company, companyMap),
+              industry: resolveName(detail.industry, industryMap),
+              city: detail.city?.name || '',
+              skills: Array.isArray(detail.skills) ? detail.skills : [],
+              interests: Array.isArray(detail.interests) ? detail.interests : [],
+              habits: Array.isArray(detail.habits) ? detail.habits : [],
+            });
+
+            if (bio && bio.trim()) {
+              await UserDetail.updateOne(
+                { _id: detail._id },
+                { $set: { aboutMe: bio.trim() } }
+              );
+              updated += 1;
+            }
+          })
+        );
+      }
+
+      // Safety break if any documents in this batch couldn't be updated to avoid infinite loop
+      if (batch.length < batchSize) break;
+    }
+
+    console.log(`[AboutMeAutoGen] Processed ${processed} completed profile(s), updated ${updated}.`);
+    return { totalPending, processed, updated };
+  } catch (err) {
+    console.error('[AboutMeAutoGen] Error auto-generating About Me:', err);
+    throw err;
+  } finally {
+    isAboutMeBackfillRunning = false;
+  }
+}
+
 module.exports = {
   generateAiQuestion,
   generateAiAnswer,
@@ -1047,5 +1190,6 @@ module.exports = {
   recommendPeopleAndBusinesses,
   rankProfilesByAiProfileMatch,
   searchProfilesByAskAiQuery,
-  generateAboutMeBio
+  generateAboutMeBio,
+  autoGenerateMissingAboutMe
 };

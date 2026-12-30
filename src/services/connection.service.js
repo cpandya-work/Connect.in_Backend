@@ -351,12 +351,24 @@ const getReceivedRequests = async (userId, search = '', filter = '') => {
 };
 
 const getActiveConnections = async (userId, search = '', filter = '') => {
-  const connections = await UserConnections.find({
-    $or: [
-      { connection1Id: userId },
-      { connection2Id: userId },
-    ],
-  }).lean();
+  const [connections, loggedInUserDoc] = await Promise.all([
+    UserConnections.find({
+      $or: [
+        { connection1Id: userId },
+        { connection2Id: userId },
+      ],
+    }).lean(),
+    User.findById(userId)
+      .populate({
+        path: 'userDetailId',
+        populate: [
+          { path: 'city', model: 'City', select: 'name' },
+          { path: 'businessCategory', model: 'BusinessCategory', select: 'name' },
+        ],
+      })
+      .select('userDetailId')
+      .lean(),
+  ]);
 
   const connectedUserIds = connections.map(c =>
     c.connection1Id.toString() === userId.toString() ? c.connection2Id : c.connection1Id
@@ -365,7 +377,7 @@ const getActiveConnections = async (userId, search = '', filter = '') => {
   let result = await User.find({ _id: { $in: connectedUserIds } })
     .populate({
       path: 'userDetailId',
-      select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory',
+      select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory industry company position skills interests habits sports pincode',
       populate: [
         { path: 'city', model: 'City', select: 'name' },
         { path: 'businessCategory', model: 'BusinessCategory', select: 'name' }
@@ -383,15 +395,40 @@ const getActiveConnections = async (userId, search = '', filter = '') => {
     }
   });
 
-  // Fetch city names for unpopulated cities
+  // Fetch city names for unpopulated cities + industry/company master maps for common-feature matching
+  const Industry = require('../models/Industry.model');
+  const Company = require('../models/Company.model');
   let cityMap = new Map();
-  if (cityIds.length > 0) {
-    const uniqueCityIds = [...new Set(cityIds)];
-    const cities = await City.find({ _id: { $in: uniqueCityIds } }).select('name _id').lean();
-    cityMap = new Map(cities.map(c => [c._id.toString(), c.name]));
+  const [citiesList, industriesList, companiesList] = await Promise.all([
+    cityIds.length > 0 ? City.find({ _id: { $in: [...new Set(cityIds)] } }).select('name _id').lean() : Promise.resolve([]),
+    Industry.find().select('_id name').lean(),
+    Company.find().select('_id name').lean(),
+  ]);
+  if (citiesList.length > 0) {
+    cityMap = new Map(citiesList.map(c => [c._id.toString(), c.name]));
   }
+  const industryMap = new Map(industriesList.map(i => [String(i._id), i.name]));
+  const companyMap = new Map(companiesList.map(c => [String(c._id), c.name]));
+  const resolveMaster = (val, map) => {
+    const s = String(val || '').trim();
+    if (!s) return '';
+    if (/^[0-9a-fA-F]{24}$/.test(s)) return map.get(s) || '';
+    return s;
+  };
 
-  // Map results to include city names
+  const myDetailRaw = loggedInUserDoc?.userDetailId;
+  const myDetail = myDetailRaw
+    ? {
+        ...myDetailRaw,
+        industry: resolveMaster(myDetailRaw.industry, industryMap),
+        company: resolveMaster(myDetailRaw.company, companyMap),
+      }
+    : null;
+  const myCityName = myDetailRaw?.city?.name ? String(myDetailRaw.city.name).trim().toLowerCase() : '';
+
+  const { rankProfilesByAiProfileMatch } = require('./ai.service');
+
+  // Map results to include city names and resolved industry/company for matching
   let formattedResult = result
     .filter(user => user.userDetailId)
     .map((user) => {
@@ -400,15 +437,16 @@ const getActiveConnections = async (userId, search = '', filter = '') => {
       
       if (city) {
         if (typeof city === 'object' && city.name) {
-          // City is populated
           cityName = city.name;
         } else {
-          // City is an ObjectId, get from map
           cityName = cityMap.get(city.toString()) || null;
         }
       }
 
       const isBiz = user.userDetailId.isBusinessProfile === true;
+      const resolvedIndustry = resolveMaster(user.userDetailId.industry, industryMap);
+      const resolvedCompany = resolveMaster(user.userDetailId.company, companyMap);
+
       return {
         _id: user._id,
         userDetailId: {
@@ -418,11 +456,40 @@ const getActiveConnections = async (userId, search = '', filter = '') => {
           gender: isBiz ? null : (user.userDetailId.gender || null),
           dateOfBirth: isBiz ? null : (user.userDetailId.dateOfBirth || null),
           city: cityName,
+          industry: resolvedIndustry || user.userDetailId.industry,
+          company: resolvedCompany || user.userDetailId.company,
+          businessCategoryName: user.userDetailId.businessCategory?.name || '',
           isBusinessProfile: isBiz,
           businessTagline: user.userDetailId.businessTagline || null,
         }
       };
     });
+
+  // Compute common features (aiMatchReasons) between logged-in user and each connection
+  if (myDetail && formattedResult.length > 0) {
+    const candidateInputs = formattedResult.map(u => ({
+      _id: u._id,
+      ...u.userDetailId,
+    }));
+    const ranked = rankProfilesByAiProfileMatch(myDetail, candidateInputs);
+    const reasonsMap = new Map(ranked.map(r => [String(r._id), r.aiMatchReasons || []]));
+
+    formattedResult = formattedResult.map(u => {
+      const reasons = [...(reasonsMap.get(String(u._id)) || [])];
+      const theirCity = u.userDetailId?.city ? String(u.userDetailId.city).trim() : '';
+      if (myCityName && theirCity && myCityName === theirCity.toLowerCase() && reasons.length < 4) {
+        reasons.push(`Same city: ${theirCity}`);
+      }
+      return {
+        ...u,
+        aiMatchReasons: reasons.slice(0, 4),
+        userDetailId: {
+          ...u.userDetailId,
+          aiMatchReasons: reasons.slice(0, 4),
+        },
+      };
+    });
+  }
 
   if (filter === 'business') {
     formattedResult = formattedResult.filter(user => user.userDetailId?.isBusinessProfile === true);

@@ -2669,11 +2669,6 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     }
   }
 
-  await saveBroadcastMailerSection(`incompleteProfile.${stage}`, {
-    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
-    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
-  });
-
   const {
     sendEmail,
     isScheduledMailerType,
@@ -2723,7 +2718,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     subject = configuredSubject;
     html = renderIncompleteProfileEmailHtml(recipientName, configuredBody, trackingPixelUrl);
   } else if (type === 'CITY_INDUSTRY_SNAPSHOT') {
-    const { resolveSnapshotMatchDetails } = require('../services/scheduler.service');
+    const { resolveSnapshotMatchDetails, getAskAiNetworkMatchesForUser } = require('../services/scheduler.service');
     const { cityIds, cityName } = await resolveTestMailerCity(recipientUserDetail);
     if (cityIds.length === 0) {
       return res.status(400).json({
@@ -2733,12 +2728,10 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     }
     const rawMatches = await UserDetail.find({
       city: { $in: cityIds },
-      fullName: { $exists: true, $ne: '' }
+      isBusinessProfile: { $ne: true },
+      fullName: { $exists: true, $nin: [null, ''] }
     })
-      .sort({ _id: -1 })
-      .limit(5)
-      .select('fullName businessName isBusinessProfile position company industry city')
-      .populate('city', 'name')
+      .select('_id fullName businessName isBusinessProfile position company industry city skills interests habits sports dateOfBirth pincode')
       .lean();
 
     if (rawMatches.length === 0) {
@@ -2747,7 +2740,13 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
         message: `No members found in ${cityName} (city of ${TEST_MAILER_REFERENCE_MOBILE}) to preview in test mail.`
       });
     }
-    const matches = await resolveSnapshotMatchDetails(rawMatches);
+    const resolvedCandidates = await resolveSnapshotMatchDetails(rawMatches);
+    let matches = recipientUserDetail
+      ? await getAskAiNetworkMatchesForUser(recipientUserDetail, resolvedCandidates, null, 12)
+      : [];
+    if (!matches || matches.length === 0) {
+      matches = resolvedCandidates.slice(0, 12);
+    }
     const resolvedIndustry = recipientUserDetail?.industry
       ? (await resolveSnapshotMatchDetails([{ industry: recipientUserDetail.industry }]))[0]?.industry
       : (matches[0]?.industry || '');

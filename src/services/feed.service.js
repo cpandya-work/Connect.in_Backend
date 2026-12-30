@@ -52,6 +52,43 @@ const shuffleArray = (array, seedVal) => {
   return array;
 };
 
+const calcAgeFromDob = (dob) =>
+  dob ? Math.floor((Date.now() - new Date(dob)) / (365.25 * 24 * 60 * 60 * 1000)) : null;
+
+const orderProfilesByAgeAndPincode = (profiles, loggedInAge, loggedInPincode, seed = null) => {
+  const ordered = [...profiles];
+  shuffleArray(ordered, seed);
+
+  if (loggedInAge === null || loggedInAge === undefined) {
+    if (!loggedInPincode) return ordered;
+    const matchingProfiles = ordered.filter(p => p.pincode && p.pincode.toString().trim() === loggedInPincode);
+    const nonMatchingProfiles = ordered.filter(p => !p.pincode || p.pincode.toString().trim() !== loggedInPincode);
+    return matchingProfiles.concat(nonMatchingProfiles);
+  }
+
+  const getAgeRank = (p) => {
+    if (p.age === null || p.age === undefined) return { tier: 2, diff: Infinity };
+    const diff = Math.abs(p.age - loggedInAge);
+    return { tier: diff <= 2 ? 0 : 1, diff };
+  };
+
+  ordered.sort((a, b) => {
+    const ra = getAgeRank(a);
+    const rb = getAgeRank(b);
+    if (ra.tier !== rb.tier) return ra.tier - rb.tier;
+    if (ra.tier === 1 && ra.diff !== rb.diff) return ra.diff - rb.diff;
+
+    if (loggedInPincode) {
+      const aPin = a.pincode && a.pincode.toString().trim() === loggedInPincode ? 0 : 1;
+      const bPin = b.pincode && b.pincode.toString().trim() === loggedInPincode ? 0 : 1;
+      if (aPin !== bPin) return aPin - bPin;
+    }
+    return 0;
+  });
+
+  return ordered;
+};
+
 const getMatchingCityConditions = async (userCity) => {
   if (!userCity) return null;
 
@@ -135,6 +172,7 @@ const getFeed = async (userId, userGender, cursor = null, limit = 20, filters = 
   ]);
 
   const loggedInPincode = loggedInUserDoc?.userDetailId?.pincode ? loggedInUserDoc.userDetailId.pincode.toString().trim() : null;
+  const loggedInAge = calcAgeFromDob(loggedInUserDoc?.userDetailId?.dateOfBirth);
 
   const excludedIds = new Set();
 
@@ -371,28 +409,7 @@ const getFeed = async (userId, userGender, cursor = null, limit = 20, filters = 
     };
   });
 
-  // Group by pincode matching if logged-in user has a pincode
-  if (loggedInPincode) {
-    const matchingProfiles = result.filter(p => p.pincode && p.pincode.toString().trim() === loggedInPincode);
-    const nonMatchingProfiles = result.filter(p => !p.pincode || p.pincode.toString().trim() !== loggedInPincode);
-
-    for (let i = matchingProfiles.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [matchingProfiles[i], matchingProfiles[j]] = [matchingProfiles[j], matchingProfiles[i]];
-    }
-    for (let i = nonMatchingProfiles.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [nonMatchingProfiles[i], nonMatchingProfiles[j]] = [nonMatchingProfiles[j], nonMatchingProfiles[i]];
-    }
-
-    result = matchingProfiles.concat(nonMatchingProfiles);
-  } else {
-    // Shuffle the results to display users randomly
-    for (let i = result.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [result[i], result[j]] = [result[j], result[i]];
-    }
-  }
+  result = orderProfilesByAgeAndPincode(result, loggedInAge, loggedInPincode);
 
   const hasMore = result.length > limit;
   const profiles = hasMore ? result.slice(0, limit) : result;
@@ -419,6 +436,7 @@ const getFeedWeb = async (userId, userGender, page = 1, limit = 20, filters = {}
   ]);
 
   const loggedInPincode = loggedInUserDoc?.userDetailId?.pincode ? loggedInUserDoc.userDetailId.pincode.toString().trim() : null;
+  const loggedInAge = calcAgeFromDob(loggedInUserDoc?.userDetailId?.dateOfBirth);
 
   const excludedIds = new Set();
 
@@ -656,24 +674,15 @@ const getFeedWeb = async (userId, userGender, page = 1, limit = 20, filters = {}
     };
   });
 
-  // AI Profile-to-Profile matching (restricted to Top 12 Matches) or pincode grouping
+  // AI Profile-to-Profile matching (restricted to Top 12 Matches) or age +/- 2 yrs + pincode grouping
   if (filters.aiMatches) {
     const rawDetail = await UserDetail.findById(loggedInUserDoc?.userDetailId)
       .populate('city')
       .lean();
     const loggedInUserDetail = await enrichUserDetailForAi(rawDetail);
     result = rankProfilesByAiProfileMatch(loggedInUserDetail, result).slice(0, 12);
-  } else if (loggedInPincode) {
-    const matchingProfiles = result.filter(p => p.pincode && p.pincode.toString().trim() === loggedInPincode);
-    const nonMatchingProfiles = result.filter(p => !p.pincode || p.pincode.toString().trim() !== loggedInPincode);
-
-    shuffleArray(matchingProfiles, seed ? seed + '_match' : null);
-    shuffleArray(nonMatchingProfiles, seed ? seed + '_nonmatch' : null);
-
-    result = matchingProfiles.concat(nonMatchingProfiles);
   } else {
-    // Shuffle the results to display users randomly
-    shuffleArray(result, seed);
+    result = orderProfilesByAgeAndPincode(result, loggedInAge, loggedInPincode, seed);
   }
 
   // Calculate pagination
@@ -712,6 +721,7 @@ const getBusinessFeed = async (userId, page = 1, limit = 20, filters = {}, searc
   ]);
 
   const loggedInPincode = loggedInUserDoc?.userDetailId?.pincode ? loggedInUserDoc.userDetailId.pincode.toString().trim() : null;
+  const loggedInAge = calcAgeFromDob(loggedInUserDoc?.userDetailId?.dateOfBirth);
 
   const excludedIds = new Set();
 
