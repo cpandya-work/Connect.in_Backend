@@ -12,7 +12,7 @@ async function run() {
   await mongoose.connect(mongoUri);
   console.log('Connected to MongoDB. Starting About Me backfill for completed profiles...');
 
-  const result = await autoGenerateMissingAboutMe({ onlyToday: false });
+  const result = await autoGenerateMissingAboutMe({ batchSize: 50, onlyToday: false });
   console.log('Backfill complete:', result);
 
   await mongoose.disconnect();

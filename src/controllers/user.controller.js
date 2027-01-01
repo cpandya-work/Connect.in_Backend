@@ -774,6 +774,16 @@ const saveProfileStep = asyncHandler(async (req, res) => {
     });
     await User.findByIdAndUpdate(req.user._id, { userDetailId: userDetail._id });
   }
+
+  if (userDetail && userDetail.isProfileComplete && !userDetail.isBusinessProfile && !(userDetail.aboutMe && userDetail.aboutMe.trim())) {
+    const detailSnapshot = userDetail.toObject ? userDetail.toObject() : { ...userDetail };
+    setImmediate(() => {
+      const { generateAndSaveAboutMeForDetail } = require('../services/ai.service');
+      generateAndSaveAboutMeForDetail(detailSnapshot).catch((err) => {
+        console.error('Error auto-generating About Me on profile completion:', err);
+      });
+    });
+  }
   
   success(res, {
     profile: userDetail,

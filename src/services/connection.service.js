@@ -5,9 +5,76 @@ const UserSkips = require('../models/UserSkips.model');
 const User = require('../models/User.model');
 const UserDetail = require('../models/UserDetail.model');
 const City = require('../models/City.model');
+const Industry = require('../models/Industry.model');
+const Company = require('../models/Company.model');
 const { sendLikeNotification, sendConnectionRequestNotification, sendConnectionAcceptedNotification } = require('./notification.service');
 const { sendConnectionRequestEmail, sendConnectionAcceptedEmail, sendFastConnectConnectedEmail, sendIncomingLikeEmail } = require('./email.service');
 const { sendConnectionRequestSms, sendConnectionAcceptedSms, sendProfileLikedSms } = require('./sms.service');
+
+/**
+ * Compute common features (aiMatchReasons) between the logged-in user and a list of candidate profile objects.
+ * Returns a Map<string, string[]> keyed by candidate _id string.
+ */
+const computeAiMatchReasonsMap = async (userId, candidates = []) => {
+  const reasonsMap = new Map();
+  if (!userId || !Array.isArray(candidates) || candidates.length === 0) return reasonsMap;
+
+  const [loggedInUserDoc, industriesList, companiesList] = await Promise.all([
+    User.findById(userId)
+      .populate({
+        path: 'userDetailId',
+        populate: [
+          { path: 'city', model: 'City', select: 'name' },
+          { path: 'businessCategory', model: 'BusinessCategory', select: 'name' },
+        ],
+      })
+      .select('userDetailId')
+      .lean(),
+    Industry.find().select('_id name').lean(),
+    Company.find().select('_id name').lean(),
+  ]);
+
+  const myDetailRaw = loggedInUserDoc?.userDetailId;
+  if (!myDetailRaw) return reasonsMap;
+
+  const industryMap = new Map(industriesList.map(i => [String(i._id), i.name]));
+  const companyMap = new Map(companiesList.map(c => [String(c._id), c.name]));
+  const resolveMaster = (val, map) => {
+    const s = String(val || '').trim();
+    if (!s) return '';
+    if (/^[0-9a-fA-F]{24}$/.test(s)) return map.get(s) || '';
+    return s;
+  };
+
+  const myDetail = {
+    ...myDetailRaw,
+    industry: resolveMaster(myDetailRaw.industry, industryMap),
+    company: resolveMaster(myDetailRaw.company, companyMap),
+  };
+  const myCityName = myDetailRaw?.city?.name ? String(myDetailRaw.city.name).trim().toLowerCase() : '';
+
+  const resolvedCandidates = candidates.map((c) => ({
+    ...c,
+    industry: resolveMaster(c.industry, industryMap) || c.industry,
+    company: resolveMaster(c.company, companyMap) || c.company,
+  }));
+
+  const { rankProfilesByAiProfileMatch } = require('./ai.service');
+  const ranked = rankProfilesByAiProfileMatch(myDetail, resolvedCandidates);
+  const rawReasonsMap = new Map(ranked.map(r => [String(r._id), r.aiMatchReasons || []]));
+
+  for (const c of resolvedCandidates) {
+    const idStr = String(c._id);
+    const reasons = [...(rawReasonsMap.get(idStr) || [])];
+    const theirCity = c.city ? String(c.city).trim() : '';
+    if (myCityName && theirCity && myCityName === theirCity.toLowerCase() && reasons.length < 4) {
+      reasons.push(`Same city: ${theirCity}`);
+    }
+    reasonsMap.set(idStr, reasons.slice(0, 4));
+  }
+
+  return reasonsMap;
+};
 
 const likeUser = async (userId, likedUserId) => {
   const like = await UserLikes.create({ userId, likedUserId });
@@ -64,7 +131,7 @@ const getLikedUsers = async (userId, search = '', filter = '') => {
       path: 'likedUserId',
       populate: { 
         path: 'userDetailId', 
-        select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory',
+        select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory industry company position skills interests habits sports pincode',
         populate: [
           { path: 'city', model: 'City', select: 'name' },
           { path: 'businessCategory', model: 'BusinessCategory', select: 'name' }
@@ -107,21 +174,38 @@ const getLikedUsers = async (userId, search = '', filter = '') => {
         }
       }
 
-      const isBiz = l.likedUserId.userDetailId?.isBusinessProfile === true;
-      const catName = isBiz ? (l.likedUserId.userDetailId?.businessCategory?.name || l.likedUserId.userDetailId?.businessCategory || null) : null;
+      const ud = l.likedUserId.userDetailId;
+      const isBiz = ud?.isBusinessProfile === true;
+      const catName = isBiz ? (ud?.businessCategory?.name || ud?.businessCategory || null) : null;
       return {
         _id: l.likedUserId._id,
-        fullName: isBiz ? l.likedUserId.userDetailId?.businessName : l.likedUserId.userDetailId?.fullName,
+        fullName: isBiz ? ud?.businessName : ud?.fullName,
         city: cityName,
-        profileImage: isBiz ? l.likedUserId.userDetailId?.businessLogo : l.likedUserId.userDetailId?.profileImage,
-        gender: isBiz ? null : (l.likedUserId.userDetailId?.gender || null),
-        dateOfBirth: isBiz ? null : (l.likedUserId.userDetailId?.dateOfBirth || null),
+        profileImage: isBiz ? ud?.businessLogo : ud?.profileImage,
+        gender: isBiz ? null : (ud?.gender || null),
+        dateOfBirth: isBiz ? null : (ud?.dateOfBirth || null),
         isBusinessProfile: isBiz,
-        businessTagline: l.likedUserId.userDetailId?.businessTagline || null,
-        businessName: isBiz ? l.likedUserId.userDetailId?.businessName : null,
-        businessLogo: isBiz ? l.likedUserId.userDetailId?.businessLogo : null,
+        businessTagline: ud?.businessTagline || null,
+        businessName: isBiz ? ud?.businessName : null,
+        businessLogo: isBiz ? ud?.businessLogo : null,
         businessCategory: catName,
         businessCategoryName: catName,
+        _matchDetail: {
+          _id: l.likedUserId._id,
+          city: cityName,
+          industry: ud?.industry,
+          company: ud?.company,
+          position: ud?.position,
+          skills: ud?.skills,
+          interests: ud?.interests,
+          habits: ud?.habits,
+          sports: ud?.sports,
+          dateOfBirth: isBiz ? null : (ud?.dateOfBirth || null),
+          pincode: ud?.pincode,
+          businessCategory: ud?.businessCategory,
+          businessCategoryName: catName,
+          isBusinessProfile: isBiz,
+        },
       };
     });
 
@@ -135,6 +219,14 @@ const getLikedUsers = async (userId, search = '', filter = '') => {
     result = result.filter(user => 
       user.fullName?.toLowerCase().includes(search.trim().toLowerCase())
     );
+  }
+
+  if (result.length > 0) {
+    const reasonsMap = await computeAiMatchReasonsMap(userId, result.map(u => u._matchDetail));
+    result = result.map(({ _matchDetail, ...u }) => ({
+      ...u,
+      aiMatchReasons: reasonsMap.get(String(u._id)) || [],
+    }));
   }
 
   return result;
@@ -608,7 +700,7 @@ const getUsersWhoLikedMe = async (userId, search = '', filter = '') => {
       path: 'userId',
       populate: { 
         path: 'userDetailId', 
-        select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory',
+        select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory industry company position skills interests habits sports pincode',
         populate: [
           { path: 'city', model: 'City', select: 'name' },
           { path: 'businessCategory', model: 'BusinessCategory', select: 'name' }
@@ -651,21 +743,38 @@ const getUsersWhoLikedMe = async (userId, search = '', filter = '') => {
         }
       }
 
-      const isBiz = l.userId.userDetailId?.isBusinessProfile === true;
-      const catName = isBiz ? (l.userId.userDetailId?.businessCategory?.name || l.userId.userDetailId?.businessCategory || null) : null;
+      const ud = l.userId.userDetailId;
+      const isBiz = ud?.isBusinessProfile === true;
+      const catName = isBiz ? (ud?.businessCategory?.name || ud?.businessCategory || null) : null;
       return {
         _id: l.userId._id,
-        fullName: isBiz ? l.userId.userDetailId?.businessName : l.userId.userDetailId?.fullName,
+        fullName: isBiz ? ud?.businessName : ud?.fullName,
         city: cityName,
-        profileImage: isBiz ? l.userId.userDetailId?.businessLogo : l.userId.userDetailId?.profileImage,
-        gender: isBiz ? null : (l.userId.userDetailId?.gender || null),
-        dateOfBirth: isBiz ? null : (l.userId.userDetailId?.dateOfBirth || null),
+        profileImage: isBiz ? ud?.businessLogo : ud?.profileImage,
+        gender: isBiz ? null : (ud?.gender || null),
+        dateOfBirth: isBiz ? null : (ud?.dateOfBirth || null),
         isBusinessProfile: isBiz,
-        businessTagline: l.userId.userDetailId?.businessTagline || null,
-        businessName: isBiz ? l.userId.userDetailId?.businessName : null,
-        businessLogo: isBiz ? l.userId.userDetailId?.businessLogo : null,
+        businessTagline: ud?.businessTagline || null,
+        businessName: isBiz ? ud?.businessName : null,
+        businessLogo: isBiz ? ud?.businessLogo : null,
         businessCategory: catName,
         businessCategoryName: catName,
+        _matchDetail: {
+          _id: l.userId._id,
+          city: cityName,
+          industry: ud?.industry,
+          company: ud?.company,
+          position: ud?.position,
+          skills: ud?.skills,
+          interests: ud?.interests,
+          habits: ud?.habits,
+          sports: ud?.sports,
+          dateOfBirth: isBiz ? null : (ud?.dateOfBirth || null),
+          pincode: ud?.pincode,
+          businessCategory: ud?.businessCategory,
+          businessCategoryName: catName,
+          isBusinessProfile: isBiz,
+        },
       };
     });
 
@@ -679,6 +788,14 @@ const getUsersWhoLikedMe = async (userId, search = '', filter = '') => {
     result = result.filter(user => 
       user.fullName?.toLowerCase().includes(search.trim().toLowerCase())
     );
+  }
+
+  if (result.length > 0) {
+    const reasonsMap = await computeAiMatchReasonsMap(userId, result.map(u => u._matchDetail));
+    result = result.map(({ _matchDetail, ...u }) => ({
+      ...u,
+      aiMatchReasons: reasonsMap.get(String(u._id)) || [],
+    }));
   }
 
   return result;
@@ -735,7 +852,7 @@ const getSkippedUsers = async (userId) => {
       path: 'skippedUserId',
       populate: { 
         path: 'userDetailId', 
-        select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory',
+        select: 'fullName city profileImage gender dateOfBirth isBusinessProfile businessName businessLogo businessCoverImage businessTagline businessCategory industry company position skills interests habits sports pincode',
         populate: [
           { path: 'city', model: 'City', select: 'name' },
           { path: 'businessCategory', model: 'BusinessCategory', select: 'name' }

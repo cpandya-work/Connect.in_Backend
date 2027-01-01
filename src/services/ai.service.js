@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const axios = require('axios');
 const UserDetail = require('../models/UserDetail.model');
 const User = require('../models/User.model');
@@ -1078,11 +1079,68 @@ async function generateAboutMeBio(profileInput = {}) {
 
 let isAboutMeBackfillRunning = false;
 
+async function generateAndSaveAboutMeForDetail(detail, maps = null) {
+  if (!detail || detail.isBusinessProfile === true) return null;
+  if (detail.aboutMe && String(detail.aboutMe).trim()) return detail.aboutMe;
+
+  const Industry = require('../models/Industry.model');
+  const Company = require('../models/Company.model');
+  const Position = require('../models/Position.model');
+
+  let industryMap = maps?.industryMap;
+  let companyMap = maps?.companyMap;
+  let positionMap = maps?.positionMap;
+
+  if (!industryMap || !companyMap || !positionMap) {
+    const [industries, companies, positions] = await Promise.all([
+      Industry.find().select('_id name').lean(),
+      Company.find().select('_id name').lean(),
+      Position.find().select('_id name').lean(),
+    ]);
+    industryMap = new Map(industries.map((d) => [String(d._id), d.name]));
+    companyMap = new Map(companies.map((d) => [String(d._id), d.name]));
+    positionMap = new Map(positions.map((d) => [String(d._id), d.name]));
+  }
+
+  const resolveName = (val, map) => {
+    const s = String(val || '').trim();
+    if (!s) return '';
+    if (/^[0-9a-fA-F]{24}$/.test(s)) return map.get(s) || '';
+    return s;
+  };
+
+  let cityName = detail.city?.name || '';
+  if (!cityName && detail.city && mongoose.Types.ObjectId.isValid(String(detail.city))) {
+    const cityDoc = await City.findById(detail.city).select('name').lean();
+    cityName = cityDoc?.name || '';
+  }
+
+  const bio = await generateAboutMeBio({
+    fullName: detail.fullName || '',
+    position: resolveName(detail.position, positionMap),
+    company: resolveName(detail.company, companyMap),
+    industry: resolveName(detail.industry, industryMap),
+    city: cityName,
+    skills: Array.isArray(detail.skills) ? detail.skills : [],
+    interests: Array.isArray(detail.interests) ? detail.interests : [],
+    habits: Array.isArray(detail.habits) ? detail.habits : [],
+  });
+
+  if (bio && bio.trim()) {
+    await UserDetail.updateOne(
+      { _id: detail._id },
+      { $set: { aboutMe: bio.trim() } }
+    );
+    return bio.trim();
+  }
+  return null;
+}
+
 /**
  * Auto-generate About Me bios for completed individual profiles that don't have one yet.
- * Used both for one-time backfill and the daily cron job.
+ * Used both for one-time backfill (batches of 50) and the daily cron job.
  */
-async function autoGenerateMissingAboutMe({ batchSize = 100, concurrency = 5, onlyToday = false } = {}) {
+async function autoGenerateMissingAboutMe({ batchSize = 50, concurrency = 5, onlyToday = false } = {}) {
   if (isAboutMeBackfillRunning) {
     return { skipped: true, processed: 0, updated: 0 };
   }
@@ -1119,19 +1177,15 @@ async function autoGenerateMissingAboutMe({ batchSize = 100, concurrency = 5, on
       Company.find().select('_id name').lean(),
       Position.find().select('_id name').lean(),
     ]);
-    const industryMap = new Map(industries.map((d) => [String(d._id), d.name]));
-    const companyMap = new Map(companies.map((d) => [String(d._id), d.name]));
-    const positionMap = new Map(positions.map((d) => [String(d._id), d.name]));
-
-    const resolveName = (val, map) => {
-      const s = String(val || '').trim();
-      if (!s) return '';
-      if (/^[0-9a-fA-F]{24}$/.test(s)) return map.get(s) || '';
-      return s;
+    const maps = {
+      industryMap: new Map(industries.map((d) => [String(d._id), d.name])),
+      companyMap: new Map(companies.map((d) => [String(d._id), d.name])),
+      positionMap: new Map(positions.map((d) => [String(d._id), d.name])),
     };
 
     let processed = 0;
     let updated = 0;
+    let batchNum = 0;
 
     while (true) {
       const batch = await UserDetail.find(query)
@@ -1140,36 +1194,27 @@ async function autoGenerateMissingAboutMe({ batchSize = 100, concurrency = 5, on
         .lean();
 
       if (!batch || batch.length === 0) break;
+      batchNum += 1;
+      let batchUpdated = 0;
 
       for (let i = 0; i < batch.length; i += concurrency) {
         const chunk = batch.slice(i, i + concurrency);
         await Promise.all(
           chunk.map(async (detail) => {
             processed += 1;
-            const bio = await generateAboutMeBio({
-              fullName: detail.fullName || '',
-              position: resolveName(detail.position, positionMap),
-              company: resolveName(detail.company, companyMap),
-              industry: resolveName(detail.industry, industryMap),
-              city: detail.city?.name || '',
-              skills: Array.isArray(detail.skills) ? detail.skills : [],
-              interests: Array.isArray(detail.interests) ? detail.interests : [],
-              habits: Array.isArray(detail.habits) ? detail.habits : [],
-            });
-
-            if (bio && bio.trim()) {
-              await UserDetail.updateOne(
-                { _id: detail._id },
-                { $set: { aboutMe: bio.trim() } }
-              );
+            const saved = await generateAndSaveAboutMeForDetail(detail, maps);
+            if (saved) {
               updated += 1;
+              batchUpdated += 1;
             }
           })
         );
       }
 
+      console.log(`[AboutMeAutoGen] Batch #${batchNum} (${batch.length} profiles): updated ${batchUpdated}. Total: ${updated}/${totalPending}`);
+
       // Safety break if any documents in this batch couldn't be updated to avoid infinite loop
-      if (batch.length < batchSize) break;
+      if (batchUpdated === 0 || batch.length < batchSize) break;
     }
 
     console.log(`[AboutMeAutoGen] Processed ${processed} completed profile(s), updated ${updated}.`);
@@ -1191,5 +1236,6 @@ module.exports = {
   rankProfilesByAiProfileMatch,
   searchProfilesByAskAiQuery,
   generateAboutMeBio,
+  generateAndSaveAboutMeForDetail,
   autoGenerateMissingAboutMe
 };

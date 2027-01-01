@@ -827,6 +827,17 @@ const sendCompletedProfileEmails = async (recipients, customSubject = '', custom
 const renderIncompleteProfileEmailHtml = (fullName, customBodyTemplate, trackingPixelUrl = '') =>
   renderIncompleteProfileStageEmailHtml('incomplete_profile', fullName, customBodyTemplate, trackingPixelUrl);
 
+const calcMatchAge = (match) => {
+  if (Number.isFinite(Number(match?.age)) && Number(match.age) > 0) {
+    return Math.floor(Number(match.age));
+  }
+  if (!match?.dateOfBirth) return null;
+  const dob = new Date(match.dateOfBirth);
+  if (Number.isNaN(dob.getTime())) return null;
+  const age = Math.floor((Date.now() - dob.getTime()) / (365.25 * 24 * 60 * 60 * 1000));
+  return age > 0 ? age : null;
+};
+
 const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTemplate, trackingPixelUrl = '', context = {}) => {
   const industryLabel = context?.industryName || matches?.[0]?.industry || '';
   const cityLabel = context?.cityName || matches?.[0]?.cityName || '';
@@ -840,7 +851,12 @@ const renderCityIndustrySnapshotEmailHtml = (fullName, matches, customBodyTempla
             match.position || '',
             match.company ? `at ${match.company}` : ''
           ].filter(Boolean).join(' ');
-          const metaLine = [match.industry || '', match.cityName || ''].filter(Boolean).join(' • ');
+          const age = calcMatchAge(match);
+          const metaLine = [
+            match.industry || '',
+            match.cityName || '',
+            age ? `Age: ${age}` : ''
+          ].filter(Boolean).join(' • ');
           return `
           <tr style="border-bottom: 1px solid #e9ecef;">
             <td style="padding: 12px 0; vertical-align: middle;">
