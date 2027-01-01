@@ -558,11 +558,7 @@ const sendBroadcastOfferEmail = async (recipientEmails, offerTitle, offerDescrip
   const html = useTemplate
     ? (formattedBody.includes('<!DOCTYPE') || formattedBody.includes('<html')
         ? formattedBody
-        : baseTemplate(`
-            <h2 style="margin:0 0 14px;color:#081332;font-size:22px;font-weight:700;">${subject}</h2>
-            ${formattedBody}
-            ${ctaButton(offerUrl || APP_URL, 'Explore on Connect India')}
-          `))
+        : baseTemplate(formattedBody))
     : formattedBody;
 
   let sent = 0;

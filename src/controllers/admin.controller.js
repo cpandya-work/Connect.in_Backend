@@ -1272,7 +1272,7 @@ const toggleAuthBannerCtrl = asyncHandler(async (req, res) => {
  */
 const broadcastOfferEmailCtrl = asyncHandler(async (req, res) => {
   if (!ensureBroadcastDaytimeWindow(res)) return;
-  const { title, description, imageUrl, offerUrl, days = 'all', useTemplate = true } = req.body;
+  const { title, description, imageUrl, offerUrl, days = 'all', useTemplate = true, minAge = '', maxAge = '' } = req.body;
   if (!title || !description) {
     return res.status(400).json({ success: false, message: 'title and description are required' });
   }
@@ -1281,9 +1281,11 @@ const broadcastOfferEmailCtrl = asyncHandler(async (req, res) => {
     title: String(title).trim(),
     description: String(description).trim(),
     days,
+    minAge: minAge || '',
+    maxAge: maxAge || '',
     useTemplate: shouldUseTemplate,
   });
-  const result = await broadcastOfferEmail(title, description, imageUrl, offerUrl, days, shouldUseTemplate);
+  const result = await broadcastOfferEmail(title, description, imageUrl, offerUrl, days, shouldUseTemplate, minAge, maxAge);
   success(res, result, `Offer email sent to ${result.sent} users`);
 });
 
@@ -1463,14 +1465,14 @@ const sendIncompleteProfileSmsCtrl = asyncHandler(async (req, res) => {
  * Query: days (7, 15, 30, 45, all)
  */
 const getGeneralUserCountCtrl = asyncHandler(async (req, res) => {
-  const { days = 'all' } = req.query;
-  const count = await getUsersCountByRegistration(days);
+  const { days = 'all', minAge = '', maxAge = '' } = req.query;
+  const count = await getUsersCountByRegistration(days, minAge, maxAge);
   success(res, { count }, 'User count retrieved');
 });
 
 /**
  * Send SMS to all users filtered by registration duration
- * Body: { days, message, templateId }
+ * Body: { days, message, templateId, minAge, maxAge }
  */
 const sendGeneralSmsBroadcastCtrl = asyncHandler(async (req, res) => {
   if (!ensureBroadcastDaytimeWindow(res)) return;
@@ -1482,9 +1484,9 @@ const sendGeneralSmsBroadcastCtrl = asyncHandler(async (req, res) => {
     });
   }
 
-  const { days = 'all', message, templateId } = req.body;
+  const { days = 'all', message, templateId, minAge = '', maxAge = '' } = req.body;
 
-  const users = await getUsersByRegistration(days);
+  const users = await getUsersByRegistration(days, minAge, maxAge);
 
   if (users.length === 0) {
     return res.status(200).json({ success: true, message: 'No users found matching the criteria' });
@@ -1504,11 +1506,11 @@ const sendGeneralSmsBroadcastCtrl = asyncHandler(async (req, res) => {
 
 /**
  * Get count of users with email address filtered by registration duration
- * Query: days (7, 15, 30, 45, all)
+ * Query: days (7, 15, 30, 45, all), minAge, maxAge
  */
 const getTargetedEmailUserCountCtrl = asyncHandler(async (req, res) => {
-  const { days = 'all' } = req.query;
-  const count = await getEmailUsersCountByRegistration(days);
+  const { days = 'all', minAge = '', maxAge = '' } = req.query;
+  const count = await getEmailUsersCountByRegistration(days, minAge, maxAge);
   success(res, { count }, 'Targeted email user count retrieved');
 });
 

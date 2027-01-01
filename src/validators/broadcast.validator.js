@@ -21,7 +21,9 @@ const generalSmsBroadcastSchema = Joi.object({
     'string.min': 'Message must be at least 5 characters',
     'string.max': 'Message must not exceed 500 characters',
   }),
-  templateId: Joi.string().trim().allow('').optional()
+  templateId: Joi.string().trim().allow('').optional(),
+  minAge: Joi.alternatives().try(Joi.number().integer().min(18).max(100), Joi.string().allow('', null)).optional(),
+  maxAge: Joi.alternatives().try(Joi.number().integer().min(18).max(100), Joi.string().allow('', null)).optional()
 }).or('message', 'templateId');
 
 const targetedEmailBroadcastSchema = Joi.object({

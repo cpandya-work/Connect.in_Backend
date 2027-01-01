@@ -1336,7 +1336,25 @@ const buildActiveUserTimeFilter = (days) => {
   };
 };
 
-const broadcastOfferEmail = async (title, description, imageUrl = null, offerUrl = null, days = 'all', useTemplate = true) => {
+const buildAgeDobFilter = (minAge, maxAge) => {
+  const min = parseInt(minAge, 10);
+  const max = parseInt(maxAge, 10);
+  const hasMin = !Number.isNaN(min) && min > 0;
+  const hasMax = !Number.isNaN(max) && max > 0;
+  if (!hasMin && !hasMax) return null;
+
+  const now = new Date();
+  const dobFilter = {};
+  if (hasMin) {
+    dobFilter.$lte = new Date(now.getFullYear() - min, now.getMonth(), now.getDate(), 23, 59, 59, 999);
+  }
+  if (hasMax) {
+    dobFilter.$gte = new Date(now.getFullYear() - max - 1, now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+  }
+  return dobFilter;
+};
+
+const broadcastOfferEmail = async (title, description, imageUrl = null, offerUrl = null, days = 'all', useTemplate = true, minAge = '', maxAge = '') => {
   let query = {};
 
   const activeFilter = buildActiveUserTimeFilter(days);
@@ -1344,8 +1362,14 @@ const broadcastOfferEmail = async (title, description, imageUrl = null, offerUrl
     Object.assign(query, activeFilter);
   }
 
+  const detailFilter = { email: { $exists: true, $ne: null, $ne: '' }, isEmailVerified: true };
+  const dobFilter = buildAgeDobFilter(minAge, maxAge);
+  if (dobFilter) {
+    detailFilter.dateOfBirth = dobFilter;
+  }
+
   // Collect all user emails that are verified and not null/empty
-  const userDetails = await UserDetail.find({ email: { $exists: true, $ne: null, $ne: '' }, isEmailVerified: true })
+  const userDetails = await UserDetail.find(detailFilter)
     .select('_id email')
     .lean();
 
@@ -1481,7 +1505,7 @@ const getIncompleteProfileUsers = async (days = 'all', stage = 'incomplete_profi
  * Get count of all users based on active duration
  * @param {string|number} days - Duration in days ('all', 7, 15, 30, 45)
  */
-const getUsersCountByRegistration = async (days) => {
+const getUsersCountByRegistration = async (days, minAge = '', maxAge = '') => {
   let query = {};
 
   const activeFilter = buildActiveUserTimeFilter(days);
@@ -1489,19 +1513,31 @@ const getUsersCountByRegistration = async (days) => {
     Object.assign(query, activeFilter);
   }
 
+  const dobFilter = buildAgeDobFilter(minAge, maxAge);
+  if (dobFilter) {
+    const matchingDetails = await UserDetail.find({ dateOfBirth: dobFilter }).select('_id').lean();
+    query.userDetailId = { $in: matchingDetails.map(d => d._id) };
+  }
+
   return await User.countDocuments(query);
 };
 
 /**
- * Get list of all users filtered by active duration for SMS broadcast
+ * Get list of all users filtered by active duration & optional age range for SMS/WhatsApp broadcast
  * @param {string|number} days - Duration in days ('all', 7, 15, 30, 45)
  */
-const getUsersByRegistration = async (days) => {
+const getUsersByRegistration = async (days, minAge = '', maxAge = '') => {
   let query = {};
 
   const activeFilter = buildActiveUserTimeFilter(days);
   if (activeFilter) {
     Object.assign(query, activeFilter);
+  }
+
+  const dobFilter = buildAgeDobFilter(minAge, maxAge);
+  if (dobFilter) {
+    const matchingDetails = await UserDetail.find({ dateOfBirth: dobFilter }).select('_id').lean();
+    query.userDetailId = { $in: matchingDetails.map(d => d._id) };
   }
 
   // Get users with their phone numbers and populated details
@@ -1519,10 +1555,10 @@ const getUsersByRegistration = async (days) => {
 
 
 /**
- * Get count of users with email addresses based on active duration
+ * Get count of users with email addresses based on active duration & optional age range
  * @param {string|number} days - Duration in days ('all', 7, 15, 30, 45)
  */
-const getEmailUsersCountByRegistration = async (days) => {
+const getEmailUsersCountByRegistration = async (days, minAge = '', maxAge = '') => {
   let query = {};
 
   const activeFilter = buildActiveUserTimeFilter(days);
@@ -1530,11 +1566,17 @@ const getEmailUsersCountByRegistration = async (days) => {
     Object.assign(query, activeFilter);
   }
 
-  // Find user details that have a registered & verified email
-  const emailDetails = await UserDetail.find({
+  const detailFilter = {
     email: { $exists: true, $ne: null, $ne: '' },
     isEmailVerified: true
-  }).select('_id');
+  };
+  const dobFilter = buildAgeDobFilter(minAge, maxAge);
+  if (dobFilter) {
+    detailFilter.dateOfBirth = dobFilter;
+  }
+
+  // Find user details that have a registered & verified email
+  const emailDetails = await UserDetail.find(detailFilter).select('_id');
 
   const detailIds = emailDetails.map(d => d._id);
   query.userDetailId = { $in: detailIds };
