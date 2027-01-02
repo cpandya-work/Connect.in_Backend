@@ -772,8 +772,39 @@ const AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT = {
   `,
 };
 
-const renderCompletedProfileEmailHtml = (fullName = 'User', customBodyTemplate = '', trackingPixelUrl = '') => {
-  const askAiUrl = `${APP_URL}/?tab=ask-ai`;
+const ASK_SHARE_COMPLETED_PROFILE_DEFAULT = {
+  subject: 'Hi {name}, have a question or insight? Post on Ask & Share today! 💬',
+  ctaLabel: 'Post on Ask & Share →',
+  renderDefaultInner: (name) => `
+    <h2 style="margin:0 0 8px;color:#081332;font-size:22px;font-weight:700;">Got a question, idea, or update to share, ${name}? 💬</h2>
+    <p style="margin:0 0 18px;color:#495057;font-size:15px;line-height:1.7;">
+      Your Connect India network is active — start a conversation in the <strong>Ask &amp; Share</strong> section and get real answers from professionals and businesses.
+    </p>
+    <table width="100%" cellpadding="0" cellspacing="0" style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;margin-bottom:22px;">
+      <tr>
+        <td style="padding:20px 24px;">
+          <p style="margin:0 0 10px;color:#081332;font-weight:700;font-size:14px;">What can you post in Ask &amp; Share?</p>
+          <ul style="margin:0;padding-left:18px;color:#4b5563;font-size:14px;line-height:1.9;">
+            <li><strong>Ask for recommendations or advice</strong> from people in your industry, city, or connections.</li>
+            <li><strong>Share insights, opportunities, or updates</strong> to showcase your expertise and spark discussions.</li>
+            <li><strong>Target specific groups or interests</strong> so the right members see and respond to your post.</li>
+          </ul>
+        </td>
+      </tr>
+    </table>
+    <p style="margin:0;color:#495057;font-size:14px;line-height:1.6;">
+      Visit the <strong>Share</strong> section today and publish your first post in seconds.
+    </p>
+  `,
+};
+
+const renderCompletedProfileTemplateHtml = (
+  templateConfig,
+  ctaUrl,
+  fullName = 'User',
+  customBodyTemplate = '',
+  trackingPixelUrl = ''
+) => {
   if (customBodyTemplate && customBodyTemplate.trim()) {
     const resolvedBody = replaceNamePlaceholders(customBodyTemplate.trim(), fullName);
     if (resolvedBody.includes('<!DOCTYPE') || resolvedBody.includes('<html')) {
@@ -784,20 +815,26 @@ const renderCompletedProfileEmailHtml = (fullName = 'User', customBodyTemplate =
       : resolvedBody.split('\n').map(line => line.trim() ? `<p style="margin:0 0 12px 0;color:#495057;font-size:15px;line-height:1.7;">${line}</p>` : '<br/>').join('');
     return baseTemplate(`
       ${formattedBody}
-      ${ctaButton(askAiUrl, AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.ctaLabel)}
+      ${ctaButton(ctaUrl, templateConfig.ctaLabel)}
     `, trackingPixelUrl);
   }
 
   return baseTemplate(`
-    ${AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.renderDefaultInner(fullName || 'User')}
-    ${ctaButton(askAiUrl, AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.ctaLabel)}
+    ${templateConfig.renderDefaultInner(fullName || 'User')}
+    ${ctaButton(ctaUrl, templateConfig.ctaLabel)}
   `, trackingPixelUrl);
 };
 
-const sendCompletedProfileEmails = async (recipients, customSubject = '', customBodyTemplate = '') => {
+const sendCompletedProfileTemplateEmails = async (
+  recipients,
+  customSubject = '',
+  customBodyTemplate = '',
+  templateConfig = AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT,
+  renderFn = renderCompletedProfileEmailHtml
+) => {
   if (!recipients || recipients.length === 0) return { sent: 0, skipped: 0 };
 
-  const rawSubject = (customSubject && customSubject.trim()) ? customSubject.trim() : AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT.subject;
+  const rawSubject = (customSubject && customSubject.trim()) ? customSubject.trim() : templateConfig.subject;
   let sent = 0;
   let skipped = 0;
   const BATCH_SIZE = 50;
@@ -810,7 +847,7 @@ const sendCompletedProfileEmails = async (recipients, customSubject = '', custom
         try {
           const name = recipient.fullName || 'User';
           const resolvedSubject = replaceNamePlaceholders(rawSubject, name);
-          const html = renderCompletedProfileEmailHtml(name, customBodyTemplate);
+          const html = renderFn(name, customBodyTemplate);
           await sendEmail(recipient.email, resolvedSubject, html);
           sent++;
         } catch (err) {
@@ -823,6 +860,42 @@ const sendCompletedProfileEmails = async (recipients, customSubject = '', custom
 
   return { sent, skipped };
 };
+
+const renderCompletedProfileEmailHtml = (fullName = 'User', customBodyTemplate = '', trackingPixelUrl = '') =>
+  renderCompletedProfileTemplateHtml(
+    AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT,
+    `${APP_URL}/?tab=ask-ai`,
+    fullName,
+    customBodyTemplate,
+    trackingPixelUrl
+  );
+
+const sendCompletedProfileEmails = (recipients, customSubject = '', customBodyTemplate = '') =>
+  sendCompletedProfileTemplateEmails(
+    recipients,
+    customSubject,
+    customBodyTemplate,
+    AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT,
+    renderCompletedProfileEmailHtml
+  );
+
+const renderAskSharePromptEmailHtml = (fullName = 'User', customBodyTemplate = '', trackingPixelUrl = '') =>
+  renderCompletedProfileTemplateHtml(
+    ASK_SHARE_COMPLETED_PROFILE_DEFAULT,
+    `${APP_URL}/share`,
+    fullName,
+    customBodyTemplate,
+    trackingPixelUrl
+  );
+
+const sendAskSharePromptEmails = (recipients, customSubject = '', customBodyTemplate = '') =>
+  sendCompletedProfileTemplateEmails(
+    recipients,
+    customSubject,
+    customBodyTemplate,
+    ASK_SHARE_COMPLETED_PROFILE_DEFAULT,
+    renderAskSharePromptEmailHtml
+  );
 
 const renderIncompleteProfileEmailHtml = (fullName, customBodyTemplate, trackingPixelUrl = '') =>
   renderIncompleteProfileStageEmailHtml('incomplete_profile', fullName, customBodyTemplate, trackingPixelUrl);
@@ -1210,6 +1283,9 @@ module.exports = {
   AUTO_CONNECT_COMPLETED_PROFILE_DEFAULT,
   renderCompletedProfileEmailHtml,
   sendCompletedProfileEmails,
+  ASK_SHARE_COMPLETED_PROFILE_DEFAULT,
+  renderAskSharePromptEmailHtml,
+  sendAskSharePromptEmails,
   INCOMPLETE_PROFILE_STAGE_TEMPLATES,
   replaceNamePlaceholders,
   renderCityIndustrySnapshotEmailHtml,

@@ -1769,6 +1769,19 @@ const saveCompletedProfileScheduleCtrl = asyncHandler(async (req, res) => {
   success(res, { settings: updated }, 'Schedule saved for completed profile mailer');
 });
 
+const saveAskSharePromptScheduleCtrl = asyncHandler(async (req, res) => {
+  const { days = 'all', subject = '', htmlContent = '', schedule = {} } = req.body || {};
+
+  const updated = await saveBroadcastMailerSection('completedProfileAskShare', {
+    days,
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+    schedule: normalizeSchedulePayload(schedule),
+  });
+
+  success(res, { settings: updated }, 'Schedule saved for Ask & Share prompt mailer');
+});
+
 const saveIncompleteProfileSmsScheduleCtrl = asyncHandler(async (req, res) => {
   const { stage = 'incomplete_profile', days = 'all', schedule = {} } = req.body || {};
   if (!VALID_INCOMPLETE_SMS_STAGES.includes(stage)) {
@@ -1925,6 +1938,68 @@ const sendTestCompletedProfileEmailCtrl = asyncHandler(async (req, res) => {
     'Test User'
   );
   const html = renderCompletedProfileEmailHtml('Test User', htmlContent);
+
+  await sendEmail(email.trim(), resolvedSubject, html);
+  success(res, {}, `Test email sent successfully to ${email}`);
+});
+
+/**
+ * Broadcast email to Completed Profile users (Ask & Share Prompt template)
+ * Body: { days, subject, htmlContent }
+ */
+const sendAskSharePromptEmailBroadcastCtrl = asyncHandler(async (req, res) => {
+  if (!ensureBroadcastDaytimeWindow(res)) return;
+  const { days = 'all', subject = '', htmlContent = '' } = req.body;
+  if (!process.env.SMTP_HOST) {
+    return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
+  }
+
+  await saveBroadcastMailerSection('completedProfileAskShare', {
+    days,
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+  });
+
+  const recipients = await getCompletedProfileEmailUsers(days);
+  if (recipients.length === 0) {
+    return res.status(200).json({ success: true, data: { sent: 0, skipped: 0 }, message: 'No completed profile users found matching the criteria' });
+  }
+
+  const { sendAskSharePromptEmails } = require('../services/email.service');
+  const result = await sendAskSharePromptEmails(recipients, subject, htmlContent);
+  success(res, result, `Ask & Share prompt broadcast sent to ${result.sent} user${result.sent !== 1 ? 's' : ''}`);
+});
+
+/**
+ * Send test email for Ask & Share Prompt template
+ * Body: { email, subject, htmlContent }
+ */
+const sendTestAskSharePromptEmailCtrl = asyncHandler(async (req, res) => {
+  const { email, subject = '', htmlContent = '' } = req.body;
+  if (!email || !email.trim()) {
+    return res.status(400).json({ success: false, message: 'Test email address is required' });
+  }
+  if (!process.env.SMTP_HOST) {
+    return res.status(400).json({ success: false, message: 'SMTP is not configured on the server. Please set SMTP_HOST environment variable.' });
+  }
+
+  await saveBroadcastMailerSection('completedProfileAskShare', {
+    ...(subject && subject.trim() ? { subject: subject.trim() } : {}),
+    ...(htmlContent && htmlContent.trim() ? { htmlContent: htmlContent.trim() } : {}),
+  });
+
+  const {
+    sendEmail,
+    renderAskSharePromptEmailHtml,
+    ASK_SHARE_COMPLETED_PROFILE_DEFAULT,
+    replaceNamePlaceholders,
+  } = require('../services/email.service');
+
+  const resolvedSubject = replaceNamePlaceholders(
+    (subject && subject.trim()) ? subject.trim() : ASK_SHARE_COMPLETED_PROFILE_DEFAULT.subject,
+    'Test User'
+  );
+  const html = renderAskSharePromptEmailHtml('Test User', htmlContent);
 
   await sendEmail(email.trim(), resolvedSubject, html);
   success(res, {}, `Test email sent successfully to ${email}`);
@@ -2764,15 +2839,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     });
   } else if (type === 'ASK_SHARE') {
     subject = configuredSubject;
-    const { cityIds, cityName } = await resolveTestMailerCity(recipientUserDetail);
-    if (cityIds.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: `No registered city found for test user ${TEST_MAILER_REFERENCE_MOBILE} or recipient ${email}.`
-      });
-    }
     const testPosts = await Post.find({
-      authorCity: { $in: cityIds },
       isApproved: true,
       connectionGroupId: null
     })
@@ -2787,7 +2854,7 @@ const sendTestScheduledMailerCtrl = asyncHandler(async (req, res) => {
     if (testPosts.length === 0) {
       return res.status(400).json({
         success: false,
-        message: `No approved Ask & Share posts found in ${cityName} (city of ${TEST_MAILER_REFERENCE_MOBILE}).`
+        message: 'No approved Ask & Share posts found to preview in test mail.'
       });
     }
     html = renderAskShareEmailHtml(recipientName, testPosts, configuredBody, trackingPixelUrl);
@@ -3530,9 +3597,12 @@ module.exports = {
   getCompletedProfileEmailCountCtrl,
   sendCompletedProfileEmailBroadcastCtrl,
   sendTestCompletedProfileEmailCtrl,
+  sendAskSharePromptEmailBroadcastCtrl,
+  sendTestAskSharePromptEmailCtrl,
   getBroadcastMailerSettingsCtrl,
   saveIncompleteProfileScheduleCtrl,
   saveCompletedProfileScheduleCtrl,
+  saveAskSharePromptScheduleCtrl,
   saveIncompleteProfileSmsScheduleCtrl,
   getSharePromptsCtrl,
   getSharePromptsAnalyticsCtrl,

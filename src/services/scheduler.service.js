@@ -712,9 +712,9 @@ const scheduleOfferOfTheDay = async () => {
 /**
  * 4. Ask & Share Scheduled Mailer Generator
  * Finds active users who have not opted out of askShareNotifications.
- * For each user, fetches up to 10 ask/share posts in their same city:
- *   - Priority 1: Posts created today in the user's city
- *   - Priority 2: If fewer than 10 today, backfill from previous dates in the same city (max 10 total)
+ * Fetches up to 10 ask/share posts across all cities:
+ *   - Priority 1: Posts created today
+ *   - Priority 2: If fewer than 10 today, backfill from previous dates (max 10 total)
  */
 const scheduleAskShareMailers = async () => {
   try {
@@ -729,13 +729,12 @@ const scheduleAskShareMailers = async () => {
     const customSubject = setting.subject || 'Weekly Ask & Share Updates: Trending in your Network 💬';
     const customBody = setting.body;
 
-    // Fetch verified users with valid city who have not disabled Ask-Share notifications
+    // Fetch verified users who have not disabled Ask-Share notifications
     let targetUsers = await UserDetail.find({
       email: { $exists: true, $ne: null, $ne: '' },
       isEmailVerified: true,
-      city: { $exists: true, $ne: null },
       'emailPreferences.askShareNotifications': { $ne: false }
-    }).select('_id email fullName city').lean();
+    }).select('_id email fullName').lean();
 
     if (setting.onlyActiveUsers) {
       const effectiveDays = resolveEffectiveActiveDays(true, setting.activeDays);
@@ -751,75 +750,57 @@ const scheduleAskShareMailers = async () => {
     const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
 
-    // Cache posts per city to avoid redundant queries across multiple users in the same city
-    const cityPostsCache = new Map();
+    // Fetch up to 10 public approved posts across all cities (today first, then previous dates)
+    const todayPosts = await Post.find({
+      isApproved: true,
+      connectionGroupId: null,
+      createdAt: { $gte: startOfToday }
+    })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .populate({
+        path: 'userId',
+        populate: { path: 'userDetailId', select: 'fullName businessName' }
+      })
+      .lean();
 
-    const getCityPosts = async (cityId) => {
-      const cityKey = String(cityId);
-      if (cityPostsCache.has(cityKey)) {
-        return cityPostsCache.get(cityKey);
-      }
-
-      // Query posts posted today in this city (publicly accessible, not inside private connection groups)
-      const todayPosts = await Post.find({
-        authorCity: cityId,
+    let posts = [...todayPosts];
+    if (posts.length < 10) {
+      const remainingLimit = 10 - posts.length;
+      const previousPosts = await Post.find({
         isApproved: true,
         connectionGroupId: null,
-        createdAt: { $gte: startOfToday }
+        createdAt: { $lt: startOfToday }
       })
         .sort({ createdAt: -1 })
-        .limit(10)
+        .limit(remainingLimit)
         .populate({
           path: 'userId',
           populate: { path: 'userDetailId', select: 'fullName businessName' }
         })
         .lean();
 
-      let finalPosts = [...todayPosts];
+      posts = posts.concat(previousPosts);
+    }
 
-      // If fewer than 10 posts posted today, take previous dates' posts in the same city capped to max 10
-      if (finalPosts.length < 10) {
-        const remainingLimit = 10 - finalPosts.length;
-        const previousPosts = await Post.find({
-          authorCity: cityId,
-          isApproved: true,
-          connectionGroupId: null,
-          createdAt: { $lt: startOfToday }
-        })
-          .sort({ createdAt: -1 })
-          .limit(remainingLimit)
-          .populate({
-            path: 'userId',
-            populate: { path: 'userDetailId', select: 'fullName businessName' }
-          })
-          .lean();
-
-        finalPosts = finalPosts.concat(previousPosts);
-      }
-
-      cityPostsCache.set(cityKey, finalPosts);
-      return finalPosts;
-    };
+    if (posts.length === 0) {
+      console.log('[Scheduler] No approved Ask & Share posts found. Skipping.');
+      return { scheduled: 0 };
+    }
 
     let queuedCount = 0;
     const bulkOps = [];
 
     for (const user of targetUsers) {
-      if (!user.city) continue;
-
-      const posts = await getCityPosts(user.city);
-      // Only queue email if matching community posts exist in their city
-      if (posts && posts.length > 0) {
-        bulkOps.push(buildQueuedMailItem({
-          userId: user._id,
-          recipient: user.email,
-          recipientName: user.fullName || 'User',
-          subject: customSubject,
-          type: 'ASK_SHARE',
-          scheduledFor: now,
-          renderHtml: (trackingUrl) => renderAskShareEmailHtml(user.fullName || 'User', posts, customBody, trackingUrl)
-        }));
-      }
+      bulkOps.push(buildQueuedMailItem({
+        userId: user._id,
+        recipient: user.email,
+        recipientName: user.fullName || 'User',
+        subject: customSubject,
+        type: 'ASK_SHARE',
+        scheduledFor: now,
+        renderHtml: (trackingUrl) => renderAskShareEmailHtml(user.fullName || 'User', posts, customBody, trackingUrl)
+      }));
     }
 
     if (bulkOps.length > 0) {
@@ -1051,6 +1032,7 @@ const runDynamicScheduledMailers = async (now = new Date()) => {
 
     await runScheduledBroadcastIncompleteMailers(now);
     await runScheduledBroadcastCompletedMailer(now);
+    await runScheduledBroadcastAskSharePromptMailer(now);
     await runScheduledBroadcastIncompleteSms(now);
   } catch (err) {
     console.error('[Scheduler] Error in runDynamicScheduledMailers:', err);
@@ -1096,6 +1078,38 @@ async function runScheduledBroadcastCompletedMailer(now = new Date()) {
     }
   } catch (err) {
     console.error('[BroadcastScheduler] Error running scheduled completed profile mailer:', err);
+  }
+}
+
+async function runScheduledBroadcastAskSharePromptMailer(now = new Date()) {
+  try {
+    if (!process.env.SMTP_HOST) return;
+    const settingDoc = await Setting.findOne({ key: 'broadcast_mailer_settings' });
+    const askShareCfg = settingDoc?.value?.completedProfileAskShare;
+    const sched = askShareCfg?.schedule;
+
+    const { dateStr: todayDateStr, currentDay, timeStr: currentTimeStr } = getIstClockParts(now);
+    const minuteKey = `${todayDateStr} ${currentTimeStr}`;
+    if (!isScheduleDueNow(sched, currentTimeStr, currentDay, minuteKey)) return;
+
+    await Setting.updateOne(
+      { key: 'broadcast_mailer_settings' },
+      { $set: { 'value.completedProfileAskShare.schedule.lastRunMinuteKey': minuteKey } }
+    );
+
+    const { getCompletedProfileEmailUsers } = require('./admin.service');
+    const { sendAskSharePromptEmails } = require('./email.service');
+    const recipients = await getCompletedProfileEmailUsers(askShareCfg.days || 'all');
+    if (recipients.length > 0) {
+      const res = await sendAskSharePromptEmails(
+        recipients,
+        askShareCfg.subject || '',
+        askShareCfg.htmlContent || ''
+      );
+      console.log(`[BroadcastScheduler] Ask & Share prompt mailer sent to ${res.sent} user(s) at ${minuteKey}.`);
+    }
+  } catch (err) {
+    console.error('[BroadcastScheduler] Error running scheduled Ask & Share prompt mailer:', err);
   }
 }
 

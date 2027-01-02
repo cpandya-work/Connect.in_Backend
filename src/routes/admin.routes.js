@@ -86,9 +86,12 @@ const {
   getCompletedProfileEmailCountCtrl,
   sendCompletedProfileEmailBroadcastCtrl,
   sendTestCompletedProfileEmailCtrl,
+  sendAskSharePromptEmailBroadcastCtrl,
+  sendTestAskSharePromptEmailCtrl,
   getBroadcastMailerSettingsCtrl,
   saveIncompleteProfileScheduleCtrl,
   saveCompletedProfileScheduleCtrl,
+  saveAskSharePromptScheduleCtrl,
   saveIncompleteProfileSmsScheduleCtrl,
   getDashboardStatsCtrl,
   getStatsTrendCtrl,
@@ -385,9 +388,12 @@ router.post('/notifications/test-incomplete-profile-email', sendTestIncompletePr
 router.get('/notifications/broadcast-completed-profile-email-count', getCompletedProfileEmailCountCtrl);
 router.post('/notifications/broadcast-completed-profile-email', sendCompletedProfileEmailBroadcastCtrl);
 router.post('/notifications/test-completed-profile-email', sendTestCompletedProfileEmailCtrl);
+router.post('/notifications/broadcast-ask-share-prompt-email', sendAskSharePromptEmailBroadcastCtrl);
+router.post('/notifications/test-ask-share-prompt-email', sendTestAskSharePromptEmailCtrl);
 router.get('/notifications/mailer-settings', getBroadcastMailerSettingsCtrl);
 router.put('/notifications/incomplete-profile-schedule', saveIncompleteProfileScheduleCtrl);
 router.put('/notifications/completed-profile-schedule', saveCompletedProfileScheduleCtrl);
+router.put('/notifications/ask-share-prompt-schedule', saveAskSharePromptScheduleCtrl);
 router.put('/notifications/incomplete-profile-sms-schedule', saveIncompleteProfileSmsScheduleCtrl);
 
 

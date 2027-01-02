@@ -192,12 +192,12 @@ const getSmartGroupSuggestionsCtrl = asyncHandler(async (req, res) => {
       addToBucket('skill', 'Skill', item, memberObj);
     });
 
-    const hobbies = [
-      ...(Array.isArray(d.habits) ? d.habits : []),
-      ...(Array.isArray(d.sports) ? d.sports : []),
-    ];
-    hobbies.forEach((item) => {
-      addToBucket('hobby', 'Hobby', item, memberObj);
+    (Array.isArray(d.habits) ? d.habits : []).forEach((item) => {
+      addToBucket('hobby', 'Hobby / Habit', item, memberObj);
+    });
+
+    (Array.isArray(d.sports) ? d.sports : []).forEach((item) => {
+      addToBucket('sport', 'Sport', item, memberObj);
     });
   }
 

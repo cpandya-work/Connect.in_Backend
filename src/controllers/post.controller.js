@@ -540,6 +540,12 @@ const getPosts = asyncHandler(async (req, res) => {
       queryFilter.$and.push({ userId: userId });
     } else if (filter === 'connections') {
       queryFilter.$and.push({ userId: { $in: [...connectionIds, userId] } });
+    } else if (filter === 'city') {
+      if (userCityObjectIds.length > 0) {
+        queryFilter.$and.push({ authorCity: { $in: userCityObjectIds } });
+      } else {
+        queryFilter.$and.push({ _id: null });
+      }
     } else if (filter === 'shared') {
       queryFilter.$and.push({ userId: { $ne: userId } });
     } else if (filter === 'asked') {
